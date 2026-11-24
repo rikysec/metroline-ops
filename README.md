@@ -155,7 +155,7 @@ demand/_ops/status.json                public status: tick, heartbeat, counts, o
 ```
 
 Caddy serves only `.json` and `.json.gz` names under `/demand/` (plus `_ops/status.json`), with fixed content types,
-`nosniff`, a sandboxing CSP, a one-day `Cache-Control` on 200 answers only and `no-store` on everything else.
+`nosniff`, a sandboxing CSP, a one-day `Cache-Control` on 200 and 304 answers only and `no-store` on everything else.
 
 ## Tests
 
