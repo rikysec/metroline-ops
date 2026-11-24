@@ -1,37 +1,16 @@
 {
-  "_doc": "Jobs the server agent runs on its own. interval in minutes; cmd relative to the repo root; python3 = the agent's interpreter. Edit, commit, push: the server picks it up within 10 minutes.",
+  "_doc": "Jobs the data agent (agent/ops_agent.py) runs on its own, in this order, one at a time. every_minutes = cadence; timeout_minutes = hard stop; cmd relative to the repository, python3 = the agent's interpreter (the deployed Python 3.11 environment). heavy = started only when agent/guard.py lets it (start gate) and watched by its sentinel; guard_retry_minutes = after a sentinel stop, try again that much later instead of waiting the whole interval. Every job runs under taskpolicy -b at nice 15. guard = optional threshold overrides (see agent/guard.py DEFAULTS). Changes take effect with the next deploy of this repository: nothing is pulled from GitHub.",
   "jobs": [
     {
-      "id": "poi_fleet",
+      "id": "health",
       "enabled": true,
-      "every_minutes": 720,
-      "timeout_minutes": 58,
+      "every_minutes": 10,
+      "timeout_minutes": 2,
       "cmd": [
         "python3",
-        "fleet/poi_fleet.py",
-        "--budget-minutes",
-        "50",
-        "--max-cities",
-        "35",
-        "--refresh-days",
-        "90"
+        "agent/health.py"
       ],
-      "note": "POI layers of the top-1000 cities: ≤35 cities per run, two runs a day (Overpass fair use: ~70 queries/day), every city refreshed every 90 days"
-    },
-    {
-      "id": "grid_fleet",
-      "enabled": true,
-      "every_minutes": 60,
-      "timeout_minutes": 58,
-      "cmd": [
-        "python3",
-        "fleet/ghsl_fleet.py",
-        "--budget-minutes",
-        "50",
-        "--max-cities",
-        "150"
-      ],
-      "note": "GHSL demand grids + terrain (GLO-30 + WorldCover water) for the top-1000 cities: ≤150 cities per 50-minute run, hourly until the initial bake is done (JRC/AWS have no fair-use cap; ~245 MB of tiles per run at most), tile-first; the 8 hand-baked cities are never touched"
+      "note": "local Caddy answers with the right cache headers, served file counts (heartbeat of status.json)"
     },
     {
       "id": "pinned_terrain",
@@ -45,15 +24,39 @@
       "note": "terrain of the 8 hand-baked launch cities (fleet/pinned_terrain, identical to the app's fixtures): verified against the served grid geometry and published when missing or different; daily, idempotent"
     },
     {
-      "id": "health",
+      "id": "poi_fleet",
       "enabled": true,
-      "every_minutes": 10,
-      "timeout_minutes": 2,
+      "heavy": true,
+      "every_minutes": 720,
+      "timeout_minutes": 58,
       "cmd": [
         "python3",
-        "agent/health.py"
+        "fleet/poi_fleet.py",
+        "--budget-minutes",
+        "50",
+        "--max-cities",
+        "35",
+        "--refresh-days",
+        "90"
       ],
-      "note": "local Caddy answers, served folder inventory, disk"
+      "note": "POI layers of the top-1000 cities: <=35 cities per run, two runs a day (Overpass fair use: ~70 queries/day, under 100), every city refreshed every 90 days; no early retry after a guard stop (it would spend Overpass queries)"
+    },
+    {
+      "id": "grid_fleet",
+      "enabled": true,
+      "heavy": true,
+      "every_minutes": 180,
+      "timeout_minutes": 55,
+      "guard_retry_minutes": 60,
+      "cmd": [
+        "python3",
+        "fleet/ghsl_fleet.py",
+        "--budget-minutes",
+        "45",
+        "--max-cities",
+        "60"
+      ],
+      "note": "GHSL demand grids + terrain (GLO-30 + WorldCover water) for the top-1000 cities: <=60 cities per 45-minute run every 3 hours during the initial bake (then every_minutes 10080: weekly), tile-first; the 8 hand-baked cities are never touched"
     }
   ]
 }

@@ -10,7 +10,7 @@ host serves (origin, step, rows, cols, cell size; elevation and water sized rows
 atomically into the served folder when missing or different. Idempotent and stdlib-only (python 3.9): safe to run
 daily. Exit 1 if any city fails a check (nothing half-written either way).
 
-Paths (env, set by the agent): METROLINE_DATA (~/metroline-data/demand).
+Paths: fleet/mtl_paths.py (env set by the agent: METROLINE_DATA, default ~/mtld/data/demand).
 """
 import gzip
 import hashlib
@@ -19,8 +19,10 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOME = os.path.expanduser("~")
-DATA = os.environ.get("METROLINE_DATA", os.path.join(HOME, "metroline-data", "demand"))
+sys.path.insert(0, HERE)
+import mtl_paths  # noqa: E402
+
+DATA = mtl_paths.resolve()["data"]
 SRC = os.path.join(HERE, "pinned_terrain")
 GEOMETRY = ("originLat", "originLon", "dLat", "dLon", "nRows", "nCols", "cellSizeM")
 

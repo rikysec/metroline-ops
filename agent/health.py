@@ -1,29 +1,98 @@
 #!/usr/bin/env python3
-"""health.py — cheap local checks, published inside status.json by the agent (as the `health` job output)."""
-import json, os, shutil, sys, urllib.request
+"""health.py — cheap local checks of the data host, run by the agent every 10 minutes (job `health`).
+
+Checks Caddy on 127.0.0.1:8095 the way the CDN sees it: a served file answers 200 with the one-day Cache-Control,
+a missing file 404 with no-store, the status file no-store; then counts the served files. Writes <state>/health.json
+(PRIVATE: it also holds the free disk; the public status only takes the file counts from it) and prints it.
+Exit 1 when Caddy does not answer or answers with the wrong cache headers. Paths: fleet/mtl_paths.py.
+"""
+import json
+import os
+import shutil
+import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
-HOME = os.path.expanduser("~")
-DATA = os.environ.get("METROLINE_DATA", os.path.join(HOME, "metroline-data", "demand"))
-STATE = os.environ.get("METROLINE_OPS_STATE", os.path.join(HOME, "metroline-ops-state"))
-out = {"checked": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-try:
-    with urllib.request.urlopen("http://127.0.0.1:8095/demand/cities.json", timeout=5) as r:
-        out["caddy_local"] = r.status
-except Exception as e:  # noqa: BLE001
-    out["caddy_local"] = f"error: {e}"
-try:
-    names = os.listdir(DATA)
-    out["files"] = {"grid": sum(n.startswith("grid_") for n in names), "terrain": sum(n.startswith("terrain_") for n in names),
-                    "poi": sum(n.startswith("poi_") and n.endswith(".json.gz") for n in names),
-                    "catalogue": "poi_cities.json" in names, "cities_json": "cities.json" in names}
-    out["served_mb"] = round(sum(os.path.getsize(os.path.join(DATA, n)) for n in names if os.path.isfile(os.path.join(DATA, n))) / 1e6, 1)
-except Exception as e:  # noqa: BLE001
-    out["files"] = f"error: {e}"
-du = shutil.disk_usage(HOME)
-out["disk_free_gb"] = round(du.free / 1e9, 1)
-os.makedirs(STATE, exist_ok=True)
-with open(os.path.join(STATE, "health.json"), "w") as f:
-    json.dump(out, f, indent=2)
-print(json.dumps(out, indent=2))
-sys.exit(0 if isinstance(out.get("caddy_local"), int) and out["caddy_local"] == 200 else 1)
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "fleet"))
+import mtl_paths  # noqa: E402
+
+PATHS = mtl_paths.resolve()
+DATA, STATE = PATHS["data"], PATHS["state"]
+CADDY = os.environ.get("METROLINE_CADDY_URL", "http://127.0.0.1:8095").rstrip("/")
+CACHE_200 = "max-age=86400"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # a redirect is an answer to look at, not to follow
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def fetch(path):
+    """(status, headers) for a GET on the local Caddy; (None, error text) when it does not answer."""
+    try:
+        with _OPENER.open(urllib.request.Request(CADDY + path, headers={"User-Agent": "metroline-health"}), timeout=5) as r:
+            r.read(1 << 16)
+            return r.status, r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers
+    except Exception as e:  # noqa: BLE001
+        return None, f"error: {e}"
+
+
+def check_headers():
+    """Problems with the cache headers (OT-38: errors and the status file must never be cached by the CDN)."""
+    problems = []
+    st, h = fetch("/demand/cities.json")
+    if st == 200:
+        if CACHE_200 not in (h.get("Cache-Control") or ""):
+            problems.append(f"cities.json 200 without '{CACHE_200}' (Cache-Control: {h.get('Cache-Control')})")
+        if (h.get("X-Content-Type-Options") or "").lower() != "nosniff":
+            problems.append("cities.json without X-Content-Type-Options: nosniff")
+        if h.get("Set-Cookie"):
+            problems.append("cities.json sets a cookie")
+    st, h = fetch("/demand/_health_probe_missing.json")
+    if st != 404:
+        problems.append(f"missing file answered {st} instead of 404")
+    elif "no-store" not in (h.get("Cache-Control") or ""):
+        problems.append(f"404 without no-store (Cache-Control: {h.get('Cache-Control')})")
+    st, h = fetch("/demand/_ops/status.json")
+    if st is not None and not isinstance(h, str) and "no-store" not in (h.get("Cache-Control") or ""):
+        problems.append(f"_ops/status.json without no-store (Cache-Control: {h.get('Cache-Control')})")
+    return problems
+
+
+def main():
+    out = {"checked": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    st, h = fetch("/demand/cities.json")
+    out["caddy_local"] = st if st is not None else h
+    out["caddy_headers"] = check_headers() if st is not None else ["caddy does not answer"]
+    try:
+        names = os.listdir(DATA)
+        out["files"] = {"grid": sum(n.startswith("grid_") and n.endswith(".json.gz") for n in names),
+                        "terrain": sum(n.startswith("terrain_") and n.endswith(".json.gz") for n in names),
+                        "poi": sum(n.startswith("poi_") and n.endswith(".json.gz") for n in names),
+                        "catalogue": "poi_cities.json" in names, "cities_json": "cities.json" in names}
+        out["served_mb"] = round(sum(os.path.getsize(os.path.join(DATA, n)) for n in names
+                                     if os.path.isfile(os.path.join(DATA, n))) / 1e6, 1)
+    except Exception as e:  # noqa: BLE001
+        out["files"] = f"error: {e}"
+    try:
+        out["disk_free_gb"] = round(shutil.disk_usage(DATA if os.path.isdir(DATA) else STATE).free / 1e9, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    os.makedirs(STATE, exist_ok=True)
+    tmp = os.path.join(STATE, "health.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(out, f, indent=2)
+    os.replace(tmp, os.path.join(STATE, "health.json"))
+    print(json.dumps(out, indent=2))
+    return 0 if out["caddy_local"] == 200 and not out["caddy_headers"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

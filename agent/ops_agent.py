@@ -1,45 +1,73 @@
 #!/usr/bin/env python3
 """
-metroline-ops agent — the autonomous operator of the Metroline data host (the owner's home Mac).
+metroline-ops agent — the scheduler of the Metroline data jobs on the data host.
 
-Started by launchd every 10 minutes through agent/launcher.py (installed OUTSIDE the repo by bootstrap.sh, so a bad
-push can never take the control channel down: the launcher updates the checkout, compiles this file and falls back to
-the last good commit). Each tick:
-  1. Runs the JOBS of jobs.json that are due (interval-based, one at a time, with a timeout and a lock), publishing a
-     heartbeat while a long job runs.
-  2. Runs each new one-shot COMMAND in commands/*.json exactly once (at-most-once: recorded before it starts).
-  3. Publishes a status file the dev side reads back over HTTPS:
-        ~/metroline-data/demand/_ops/status.json      (served by Caddy as /demand/_ops/status.json)
-        ~/metroline-data/demand/_ops/log.txt           (tail of this agent's log)
-        ~/metroline-data/demand/_ops/jobs/<job>.log    (tail of each job's output)
+The dev side deploys an immutable copy of this repository (git archive of one commit, a Python 3.11 environment with
+the pinned wheels of fleet/requirements-fleet.txt, a DEPLOYED file naming the commit) and launchd starts this agent
+every 10 minutes as an unprivileged user that holds no secrets. Nothing is pulled from GitHub: a push to this
+repository runs nothing until it is deployed. Each tick:
 
-Guarantees: standard library only; no sudo; never touches Caddy, cloudflared, LaunchDaemons or anything outside
-~/metroline-ops, ~/metroline-ops-state and ~/metroline-data/demand. Secrets are never read nor written. Any failure
-is reported in status.json and the next tick retries.
+  1. Runs each new one-shot COMMAND found in <state>/commands/inbox/*.json (dropped there by the deploy tool), exactly
+     once (at-most-once: recorded and moved to <state>/commands/done/ before it starts).
+  2. Runs the JOBS of jobs.json that are due (interval-based, one at a time, with a timeout and a lock). Heavy jobs
+     ("heavy": true, and commands that run a fleet) start only when agent/guard.py lets them, and its sentinel stops
+     them under memory or disk pressure. Every job runs under `taskpolicy -b` at nice 15.
+  3. Publishes two status files:
+        <data>/_ops/status.json        PUBLIC, served as /demand/_ops/status.json (no-store): tick and heartbeat
+                                        times, counts of baked/served cities, ok/ko per job. Nothing about the machine.
+        <state>/private_status.json    PRIVATE (read over ssh): deployed commit, launch, machine, guard decisions,
+                                        jobs, commands, errors, fleet summaries, health.
+     Logs (agent.log, job_<id>.log) stay in <state>; none is served.
+
+Paths: fleet/mtl_paths.py. Standard library only; no sudo; never touches Caddy, the tunnel or LaunchDaemons; writes
+only under <state> and <data>/_ops; never reads nor writes a secret. Any failure is reported in the private status
+and the next tick retries.
+
+    python3 agent/ops_agent.py              one tick
+    python3 agent/ops_agent.py --controllo  check this copy (paths, DEPLOYED, jobs.json, sources, guard probe) and
+                                            print JSON; changes nothing; exit 1 on an error
 """
 from __future__ import annotations
 
 import fcntl
 import json
-import select
-import signal
 import os
 import platform
-import shutil
+import re
+import select
+import signal
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
-HOME = os.path.expanduser("~")
-REPO = os.environ.get("METROLINE_OPS_REPO", os.path.join(HOME, "metroline-ops"))
-STATE = os.environ.get("METROLINE_OPS_STATE", os.path.join(HOME, "metroline-ops-state"))
-DATA = os.environ.get("METROLINE_DATA", os.path.join(HOME, "metroline-data", "demand"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "fleet"))
+sys.path.insert(0, HERE)
+import guard  # noqa: E402
+import mtl_paths  # noqa: E402
+
+PATHS = mtl_paths.resolve()
+REPO, STATE, DATA = PATHS["repo"], PATHS["state"], PATHS["data"]
 OPS_PUB = os.path.join(DATA, "_ops")
+PUBLIC_STATUS = os.path.join(OPS_PUB, "status.json")
+PRIVATE_STATUS = os.path.join(STATE, "private_status.json")
+COMMANDS_INBOX = os.path.join(STATE, "commands", "inbox")
+COMMANDS_DONE = os.path.join(STATE, "commands", "done")
+GUARD_HISTORY = os.path.join(STATE, "guard_samples.json")
 LOG = os.path.join(STATE, "agent.log")
-AGENT_VERSION = "1.1"
+AGENT_VERSION = "2.0"
+PUBLIC_SCHEMA = 2
 LOG_ROTATE_BYTES = 5 * 1024 * 1024
 HEARTBEAT_S = 300
+TICK_BUDGET_S = 50 * 60          # a tick never outlives its launchd interval by much
+JOB_NICE = 15
+NICE = "/usr/bin/nice"
+TASKPOLICY = "/usr/sbin/taskpolicy"
+JOB_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+HEAVY_SCRIPTS = ("fleet/ghsl_fleet.py", "fleet/poi_fleet.py")
+COMMANDS_DONE_KEEP = 500
+EXIT_EOF_WAIT_S = 10             # after the job exits, wait this long for its output pipe to close
 
 
 def now_iso() -> str:
@@ -63,7 +91,7 @@ def read_json(path, default):
 
 
 def write_text_atomic(path: str, text: str) -> None:
-    """tmp in the state dir + os.replace: a served file is never half-written (same volume: both under $HOME)."""
+    """tmp in the state dir + os.replace: a served file is never half-written (same volume: both under ~/mtld)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     os.makedirs(STATE, exist_ok=True)
     tmp = os.path.join(STATE, ".pub." + os.path.basename(path) + ".tmp")
@@ -89,7 +117,7 @@ def tail(path, lines=400) -> str:
 
 
 def rotate_logs() -> None:
-    """One generation at 5 MB: agent.log, job_*.log and launchd's own files stay bounded (≈ 10 MB each at most)."""
+    """One generation at 5 MB: agent.log and job_*.log stay bounded (≈ 10 MB each at most)."""
     try:
         for name in os.listdir(STATE):
             if not name.endswith(".log"):
@@ -101,14 +129,43 @@ def rotate_logs() -> None:
         pass
 
 
+def cleanup_legacy_public() -> None:
+    """The old agent also served its log tails; they are private now: remove the copies left in the served folder."""
+    for p in (os.path.join(OPS_PUB, "log.txt"),):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    jobs_dir = os.path.join(OPS_PUB, "jobs")
+    try:
+        for name in os.listdir(jobs_dir):
+            if name.endswith(".log"):
+                os.remove(os.path.join(jobs_dir, name))
+        os.rmdir(jobs_dir)
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------------------------------------- jobs
 def job_env() -> dict:
     env = dict(os.environ)
-    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-    env["METROLINE_OPS_REPO"] = REPO
-    env["METROLINE_OPS_STATE"] = STATE
-    env["METROLINE_DATA"] = DATA
+    env["PATH"] = JOB_PATH
+    mtl_paths.export(PATHS, env)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"   # the release is read-only
     return env
+
+
+def background_prefix(nice_path=NICE, taskpolicy_path=TASKPOLICY, current_nice=None) -> list:
+    """`taskpolicy -b` (background CPU, I/O and network) and `nice` up to 15 in front of every job. The agent may
+    already run at the launchd Nice: nice only adds what is missing to reach 15."""
+    prefix = []
+    if os.path.exists(taskpolicy_path):
+        prefix += [taskpolicy_path, "-b"]
+    cur = os.nice(0) if current_nice is None else current_nice
+    if os.path.exists(nice_path) and cur < JOB_NICE:
+        prefix += [nice_path, "-n", str(JOB_NICE - cur)]
+    return prefix
 
 
 def resolve_cmd(cmd) -> list:
@@ -126,93 +183,141 @@ def resolve_cmd(cmd) -> list:
     return out
 
 
-def run(cmd, timeout=600, log_path=None, heartbeat=None):
-    """Run a command with the repo as cwd; stream its output to `log_path`; call `heartbeat()` every 5 minutes while
-    it runs. Returns (rc, output_tail). Never raises (124 = timeout, 127 = could not start)."""
+_CHILD = {"p": None}             # the job running now (its own process group)
+
+
+def _on_term(signum, frame) -> None:
+    """launchd stops the agent with SIGTERM (kickstart -k, shutdown): the job runs in its own process group, so pass
+    the signal on, or it would outlive the agent and overlap with the next tick."""
+    p = _CHILD["p"]
+    if p is not None and p.poll() is None:
+        _signal_group(p, signal.SIGTERM)
+    raise SystemExit(128 + signum)
+
+
+def _signal_group(p, sig) -> None:
+    try:
+        os.killpg(p.pid, sig)
+    except Exception:  # noqa: BLE001
+        try:
+            p.send_signal(sig)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def run(cmd, timeout=600, log_path=None, heartbeat=None, sentinel=None):
+    """Run a command with the repo as cwd, in its own process group, behind background_prefix(); stream its output to
+    `log_path`; call `heartbeat()` every 5 minutes while it runs; let `sentinel` (guard.Sentinel) stop it (SIGTERM to
+    the group, SIGKILL after the grace period). Returns (rc, output_tail). Never raises (124 = timeout, 127 = could
+    not start; a negative rc = killed by that signal)."""
     buf = bytearray()
     lf = None
+
+    def note(text):
+        b = f"\n[{text}]\n".encode()
+        buf.extend(b)
+        if lf:
+            lf.write(b)
+            lf.flush()
+
     try:
-        argv = resolve_cmd(cmd)
+        argv = background_prefix() + resolve_cmd(cmd)
         lf = open(log_path, "ab") if log_path else None
-        # own session: a timeout kills the whole process group (sh -c … sleep … would otherwise outlive the job)
-        p = subprocess.Popen(argv, cwd=REPO, env=job_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        p = subprocess.Popen(argv, cwd=REPO, env=job_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        _CHILD["p"] = p
         fd = p.stdout.fileno()
-        started = time.time()
-        last_beat = started
-        timed_out = False
-
-        def drain(wait):
-            r, _, _ = select.select([fd], [], [], wait)
-            if not r:
-                return True
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                return False   # EOF
-            buf.extend(chunk)
-            if len(buf) > 128 * 1024:
-                del buf[:-64 * 1024]
-            if lf:
-                lf.write(chunk); lf.flush()
-            return True
-
+        started = last_beat = time.time()
+        timed_out, eof = False, False
+        term_at, killed_after_term, exited_at = None, False, None
         while True:
-            alive = drain(0.5)
-            if not alive and p.poll() is not None:
-                break
-            if p.poll() is not None and not alive:
-                break
-            if not timed_out and time.time() - started > timeout:
+            if not eof:
+                ready, _, _ = select.select([fd], [], [], 0.5)
+                if ready:
+                    chunk = os.read(fd, 65536)
+                    if chunk:
+                        buf.extend(chunk)
+                        if len(buf) > 128 * 1024:
+                            del buf[:-64 * 1024]
+                        if lf:
+                            lf.write(chunk)
+                            lf.flush()
+                    else:
+                        eof = True
+            else:
+                time.sleep(0.2)
+            now = time.time()
+            if p.poll() is not None:
+                exited_at = exited_at or now
+                if eof or now - exited_at > EXIT_EOF_WAIT_S:
+                    break
+                continue
+            if not timed_out and now - started > timeout:
                 timed_out = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except Exception:
-                    p.kill()
-                note = f"\n[timeout after {timeout}s]\n".encode()
-                buf.extend(note)
-                if lf:
-                    lf.write(note)
-            if timed_out and p.poll() is not None:
-                while drain(0.2):
-                    if p.stdout.closed:
-                        break
-                    if not select.select([fd], [], [], 0)[0]:
-                        break
-                break
-            if heartbeat and time.time() - last_beat > HEARTBEAT_S:
-                last_beat = time.time()
+                _signal_group(p, signal.SIGKILL)
+                note(f"timeout after {timeout}s")
+            if sentinel is not None and term_at is None and not timed_out and sentinel.due(now):
+                reason = sentinel.check()
+                if reason:
+                    term_at = now
+                    note(f"stopped by the guard: {reason}")
+                    _signal_group(p, signal.SIGTERM)
+            if term_at is not None and not killed_after_term and now - term_at > sentinel.th["kill_grace_s"]:
+                killed_after_term = True
+                note("still running after SIGTERM: SIGKILL")
+                _signal_group(p, signal.SIGKILL)
+            if heartbeat and now - last_beat > HEARTBEAT_S:
+                last_beat = now
                 try:
                     heartbeat()
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
         try:
             p.wait(10)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
         rc = 124 if timed_out else p.returncode
         return rc, bytes(buf[-8000:]).decode("utf-8", "replace")
     except Exception as e:  # noqa: BLE001
         return 127, (bytes(buf[-4000:]).decode("utf-8", "replace") + f"\n[failed to start: {e}]\n")
     finally:
+        _CHILD["p"] = None
         if lf:
             lf.close()
 
 
-def git_sha() -> str:
-    git = os.environ.get("METROLINE_GIT") or shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin") or "git"
+# ------------------------------------------------------------------------------------------------- facts
+def deployed_info() -> dict:
+    """DEPLOYED of this copy (written by the deploy: commit=, ramo=, ora=, release=, …); {} when absent."""
+    out = {}
     try:
-        p = subprocess.run([git, "-C", REPO, "rev-parse", "--short", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20)
-        return p.stdout.strip() if p.returncode == 0 else "unknown"
-    except Exception:
-        return "unknown"
+        with open(os.path.join(REPO, "DEPLOYED"), encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^([a-z_]{1,30})=(.{0,200})$", line.rstrip("\n"))
+                if m:
+                    out[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return out
 
 
-def host_info() -> dict:
+def repo_sha(deployed: dict) -> str:
+    commit = deployed.get("commit", "")
+    return commit[:12] if re.fullmatch(r"[0-9a-f]{7,40}", commit) else "unknown"
+
+
+def launch_info() -> dict:
+    return {"launch": os.environ.get("METROLINE_LAUNCH", "manual"), "release": REPO, "python": sys.executable,
+            "python_version": sys.version.split()[0], "venv": sys.prefix, "pid": os.getpid()}
+
+
+def host_info(sample: dict) -> dict:
+    """Machine facts: PRIVATE only (the public status never carries any of this)."""
     info = {"hostname": platform.node(), "macos": platform.mac_ver()[0], "arch": platform.machine(),
-            "python": sys.version.split()[0], "python_bin": os.path.basename(os.path.dirname(os.path.dirname(sys.executable))) + "/…/" + os.path.basename(sys.executable),
-            "agent": AGENT_VERSION, "launch": os.environ.get("METROLINE_LAUNCH", "unknown")}
+            "agent": AGENT_VERSION}
+    for k in ("disk_free_gb", "mem_free_pct", "swap_used_mb", "load1", "pageouts"):
+        info[k] = sample.get(k)
     try:
-        du = shutil.disk_usage(HOME)
-        info["disk_free_gb"] = round(du.free / 1e9, 1)
         total = 0
         for root, _, files in os.walk(STATE):
             for f in files:
@@ -221,44 +326,108 @@ def host_info() -> dict:
                 except OSError:
                     pass
         info["state_dir_mb"] = round(total / 1e6, 1)
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
     try:
-        p = subprocess.run(["sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+        p = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, timeout=5)
         if p.returncode == 0 and "sec = " in p.stdout:
             boot = int(p.stdout.split("sec = ")[1].split(",")[0])
             info["uptime_hours"] = round((time.time() - boot) / 3600, 1)
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
     return info
 
 
-class Status:
-    """The published status; `publish()` can be called at any time (heartbeat)."""
+def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health) -> dict:
+    """The PUBLIC status: times, counts and ok/ko — built from a whitelist, so nothing else can leak into it."""
+    jobs = {}
+    for jid, js in (jobs_state or {}).items():
+        if isinstance(js, dict) and isinstance(js.get("last_rc"), int) and re.fullmatch(r"[a-z0-9_]{1,40}", str(jid)):
+            jobs[str(jid)] = "ok" if js["last_rc"] == 0 else "ko"
+    cities = {}
+    for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary)):
+        if isinstance(s, dict) and isinstance(s.get("baked"), int) and isinstance(s.get("total"), int):
+            cities[key] = {"baked": s["baked"], "total": s["total"]}
+    files = health.get("files") if isinstance(health, dict) else None
+    if isinstance(files, dict):
+        served = {k: files[k] for k in ("grid", "terrain", "poi") if isinstance(files.get(k), int) and not isinstance(files.get(k), bool)}
+        if served:
+            cities["served"] = served
+    return {"schema": PUBLIC_SCHEMA, "tick": tick, "heartbeat": heartbeat, "cities": cities, "jobs": jobs}
 
-    def __init__(self, launcher: dict):
-        self.doc = {"agent": AGENT_VERSION, "tick": now_iso(), "repo_sha": git_sha(), "launcher": launcher,
-                    "host": host_info(), "jobs": {}, "commands": [], "errors": [],
-                    "fleet": read_json(os.path.join(STATE, "poi_fleet_summary.json"), None),
-                    "grid_fleet": read_json(os.path.join(STATE, "ghsl_fleet_summary.json"), None),
-                    "health": read_json(os.path.join(STATE, "health.json"), None)}
+
+class Status:
+    """Both status files; `publish()` can be called at any time (heartbeat)."""
+
+    def __init__(self, sample: dict, th: dict, guard_problems: list):
+        deployed = deployed_info()
+        self.tick = now_iso()
+        self.priv = {"agent": AGENT_VERSION, "tick": self.tick, "repo_sha": repo_sha(deployed), "deployed": deployed,
+                     "launch": launch_info(), "host": host_info(sample),
+                     "guard": {"thresholds": th, "problems": list(guard_problems), "jobs": {}},
+                     "jobs": {}, "commands": [], "errors": list(guard_problems)}
+        self._refresh()
+
+    def _refresh(self):
+        self.priv["fleet"] = read_json(os.path.join(STATE, "poi_fleet_summary.json"), None)
+        self.priv["grid_fleet"] = read_json(os.path.join(STATE, "ghsl_fleet_summary.json"), None)
+        self.priv["health"] = read_json(os.path.join(STATE, "health.json"), None)
 
     def publish(self):
-        self.doc["heartbeat"] = now_iso()
-        self.doc["fleet"] = read_json(os.path.join(STATE, "poi_fleet_summary.json"), None)
-        self.doc["grid_fleet"] = read_json(os.path.join(STATE, "ghsl_fleet_summary.json"), None)
-        self.doc["health"] = read_json(os.path.join(STATE, "health.json"), None)
+        heartbeat = now_iso()
+        self.priv["heartbeat"] = heartbeat
+        self._refresh()
+        write_json_atomic(PRIVATE_STATUS, self.priv)
         os.makedirs(OPS_PUB, exist_ok=True)
-        write_json_atomic(os.path.join(OPS_PUB, "status.json"), self.doc)
-        write_text_atomic(os.path.join(OPS_PUB, "log.txt"), tail(LOG, 400))
+        write_json_atomic(PUBLIC_STATUS, public_doc(self.tick, heartbeat, self.priv["jobs"], self.priv["fleet"],
+                                                    self.priv["grid_fleet"], self.priv["health"]))
 
 
-def run_jobs(state: dict, jobs_cfg, status: Status, deadline: float) -> None:
+# ------------------------------------------------------------------------------------------------- guard glue
+class Guard:
+    """The probe, the pageout history and the thresholds of this tick."""
+
+    def __init__(self, th: dict):
+        self.th = th
+        self.probe = guard.Probe(STATE)
+        self.history = guard.History(GUARD_HISTORY)
+
+    def sample(self) -> dict:
+        s = self.probe.sample()
+        self.history.add(s)
+        self.save()
+        return s
+
+    def gate(self, timeout_s: int):
+        """(gate result, sentinel or None)."""
+        s = self.probe.sample()
+        result = guard.check_start(s, self.history, self.th, timeout_s)
+        self.history.add(s)
+        self.save()
+        sentinel = guard.Sentinel(self.probe, self.th, s, self.history) if result["ok"] else None
+        return result, sentinel
+
+    def save(self):
+        try:
+            self.history.save()
+        except OSError:
+            pass
+
+
+def is_heavy_command(spec: dict) -> bool:
+    if "heavy" in spec:
+        return bool(spec["heavy"])
+    cmd = spec.get("cmd")
+    return isinstance(cmd, list) and len(cmd) > 1 and cmd[1] in HEAVY_SCRIPTS
+
+
+def run_jobs(state: dict, jobs_cfg, status: Status, deadline: float, grd: Guard) -> None:
     """Run every due, enabled job once (sequentially). `state["jobs"][id]` keeps last_run/last_rc/duration."""
     jobs_state = state.setdefault("jobs", {})
-    status.doc["jobs"] = jobs_state
+    status.priv["jobs"] = jobs_state
     if not isinstance(jobs_cfg, dict) or not isinstance(jobs_cfg.get("jobs"), list):
-        status.doc["errors"].append("jobs.json unreadable or malformed — keeping the previous job states, nothing run")
+        status.priv["errors"].append("jobs.json unreadable or malformed — keeping the previous job states, nothing run")
         return
     for job in jobs_cfg["jobs"]:
         try:
@@ -270,92 +439,220 @@ def run_jobs(state: dict, jobs_cfg, status: Status, deadline: float) -> None:
                 continue
             every = max(1.0, float(job.get("every_minutes", 60))) * 60
             last = float(js.get("last_run_epoch", 0))
-            if time.time() - last < every:
-                js["status"] = "idle"
-                js["next_run_in_min"] = round((every - (time.time() - last)) / 60, 1)
+            retry_after = js.get("retry_after_epoch")
+            now = time.time()
+            due = now - last >= every or (isinstance(retry_after, (int, float)) and now >= retry_after)
+            if not due:
+                js["status"] = js.get("status") if str(js.get("status", "")).startswith("stopped by the guard") else "idle"
+                js["next_run_in_min"] = round((every - (now - last)) / 60, 1)
                 continue
-            if time.time() > deadline:
+            if now > deadline:
                 js["status"] = "deferred (tick budget)"
                 continue
             timeout = int(float(job.get("timeout_minutes", 55)) * 60)
             argv = resolve_cmd(job["cmd"])   # validates
+            sentinel = None
+            if job.get("heavy"):
+                gate, sentinel = grd.gate(timeout)
+                status.priv["guard"]["jobs"][jid] = gate
+                if not gate["ok"]:
+                    waiting = "waiting (guard): " + "; ".join(gate["reasons"])
+                    if js.get("status") != waiting:
+                        log(f"job {jid}: {waiting}")
+                    js["status"] = waiting
+                    continue
             log(f"job {jid}: start {' '.join(argv[1:]) if argv[0] == sys.executable else ' '.join(argv)}")
             js["status"] = "running"
             js["last_run"] = now_iso()
             js["last_run_epoch"] = time.time()
             js.pop("next_run_in_min", None)
+            js.pop("retry_after_epoch", None)
             status.publish()
             t0 = time.time()
             job_log = os.path.join(STATE, f"job_{jid}.log")
             with open(job_log, "a") as f:
                 f.write(f"\n===== {js['last_run']} start =====\n")
-            rc, _ = run(job["cmd"], timeout=timeout, log_path=job_log, heartbeat=status.publish)
+            rc, out = run(job["cmd"], timeout=timeout, log_path=job_log, heartbeat=status.publish, sentinel=sentinel)
             js["duration_s"] = round(time.time() - t0)
             js["last_rc"] = rc
-            js["status"] = "ok" if rc == 0 else f"failed (rc {rc})"
-            write_text_atomic(os.path.join(OPS_PUB, "jobs", f"{jid}.log"), tail(job_log, 300))
-            log(f"job {jid}: rc={rc} in {js['duration_s']}s")
+            js["tail"] = out[-1500:]
+            if sentinel is not None and sentinel.stop_reason:
+                js["status"] = f"stopped by the guard: {sentinel.stop_reason}"
+                js["guard_stops"] = int(js.get("guard_stops", 0)) + 1
+                js["last_guard_stop"] = {"at": now_iso(), "reason": sentinel.stop_reason, "measured": sentinel.stop_sample}
+                retry = job.get("guard_retry_minutes")
+                if isinstance(retry, (int, float)) and not isinstance(retry, bool) and retry > 0:
+                    js["retry_after_epoch"] = time.time() + float(retry) * 60
+            else:
+                js["status"] = "ok" if rc == 0 else f"failed (rc {rc})"
+            if sentinel is not None:
+                js["sentinel_checks"] = sentinel.checks
+                grd.save()   # the sentinel's samples serve the next gate's "no pageouts in 5 minutes"
+            log(f"job {jid}: rc={rc} in {js['duration_s']}s" + (f" (guard: {sentinel.stop_reason})" if sentinel and sentinel.stop_reason else ""))
         except Exception as e:  # noqa: BLE001  — one malformed job never blocks the others
-            msg = f"job {job.get('id', '?')}: configuration error {e!r}"
+            msg = f"job {job.get('id', '?') if isinstance(job, dict) else '?'}: configuration error {e!r}"
             log(msg)
-            status.doc["errors"].append(msg)
+            status.priv["errors"].append(msg)
             if isinstance(job, dict) and "id" in job:
                 jobs_state.setdefault(str(job["id"]), {})["status"] = f"config error: {e}"[:200]
         finally:
             status.publish()
 
 
-def run_commands(state: dict, status: Status, state_path: str) -> None:
-    """One-shot commands: every commands/<name>.json runs once, keyed by file name + id + nonce, and is recorded
-    as done BEFORE it starts (at-most-once even if the tick dies)."""
+# ------------------------------------------------------------------------------------------------- commands
+def _move(src, dst_dir, name) -> None:
+    os.makedirs(dst_dir, exist_ok=True)
+    os.replace(src, os.path.join(dst_dir, name))
+
+
+def run_commands(state: dict, status: Status, state_path: str, grd: Guard) -> None:
+    """One-shot commands: every <state>/commands/inbox/<name>.json runs once, keyed by file name + id + nonce. It is
+    recorded as done and moved to commands/done/ BEFORE it starts (at-most-once even if the tick dies). A heavy
+    command that the guard does not let start stays in the inbox for the next tick."""
     done = state.setdefault("commands_done", {})
     history = state.setdefault("commands_history", [])
-    status.doc["commands"] = history[-20:]
-    cdir = os.path.join(REPO, "commands")
-    if not os.path.isdir(cdir):
+    status.priv["commands"] = history[-20:]
+    if not os.path.isdir(COMMANDS_INBOX):
         return
-    for name in sorted(os.listdir(cdir)):
-        if not name.endswith(".json"):
+    for name in sorted(os.listdir(COMMANDS_INBOX)):
+        if not name.endswith(".json") or name.startswith("."):
             continue
-        path = os.path.join(cdir, name)
+        path = os.path.join(COMMANDS_INBOX, name)
         try:
             with open(path) as f:
                 spec = json.load(f)
+            if not isinstance(spec, dict) or "cmd" not in spec:
+                raise ValueError("not an object with a cmd")
+            resolve_cmd(spec["cmd"])
         except Exception as e:  # noqa: BLE001
-            key = f"{name}#invalid#{int(os.path.getmtime(path))}"
-            if key not in done:
-                done[key] = now_iso()
-                history.append({"name": name, "ran": now_iso(), "rc": -1, "output_tail": f"invalid JSON: {e}"})
-                status.doc["errors"].append(f"command {name}: invalid JSON")
-            continue
-        if not isinstance(spec, dict) or "cmd" not in spec:
+            history.append({"name": name, "ran": now_iso(), "rc": -1, "output_tail": f"invalid command: {e}"})
+            status.priv["errors"].append(f"command {name}: invalid ({e})")
+            _move(path, COMMANDS_DONE, name + ".invalid")
             continue
         key = f"{name}#{spec.get('id', '')}#{spec.get('nonce', '')}"
         if key in done:
+            _move(path, COMMANDS_DONE, name + ".repeated")
             continue
+        timeout = int(float(spec.get("timeout_minutes", 30)) * 60)
+        sentinel = None
+        if is_heavy_command(spec):
+            gate, sentinel = grd.gate(timeout)
+            status.priv["guard"]["jobs"]["command:" + name] = gate
+            if not gate["ok"]:
+                log(f"command {name}: waiting (guard): {'; '.join(gate['reasons'])}")
+                continue
         done[key] = now_iso()
+        while len(done) > COMMANDS_DONE_KEEP:
+            done.pop(next(iter(done)))
+        _move(path, COMMANDS_DONE, name)
         write_json_atomic(state_path, state)   # recorded first: a killed tick does not re-run the command
         try:
-            timeout = int(float(spec.get("timeout_minutes", 30)) * 60)
             log(f"command {name}: start ({spec.get('note', '')})")
             t0 = time.time()
-            rc, out = run(spec["cmd"], timeout=timeout, log_path=os.path.join(STATE, "job_commands.log"), heartbeat=status.publish)
+            rc, out = run(spec["cmd"], timeout=timeout, log_path=os.path.join(STATE, "job_commands.log"),
+                          heartbeat=status.publish, sentinel=sentinel)
             entry = {"name": name, "id": spec.get("id"), "note": spec.get("note"), "ran": now_iso(), "rc": rc,
                      "duration_s": round(time.time() - t0), "output_tail": out[-4000:]}
+            if sentinel is not None and sentinel.stop_reason:
+                entry["guard_stop"] = sentinel.stop_reason
             log(f"command {name}: rc={rc} in {entry['duration_s']}s")
         except Exception as e:  # noqa: BLE001
             entry = {"name": name, "id": spec.get("id"), "ran": now_iso(), "rc": -1, "output_tail": f"error: {e!r}"}
-            status.doc["errors"].append(f"command {name}: {e!r}")
+            status.priv["errors"].append(f"command {name}: {e!r}")
         history.append(entry)
         del history[:-50]
-        status.doc["commands"] = history[-20:]
+        status.priv["commands"] = history[-20:]
         write_json_atomic(state_path, state)
         status.publish()
 
 
-def main() -> int:
+# ------------------------------------------------------------------------------------------------- check mode
+def validate_jobs(cfg, repo=None) -> list:
+    """Problems of a jobs.json document (empty list = fine)."""
+    repo = repo or REPO
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("jobs"), list):
+        return ["jobs.json: not an object with a 'jobs' list"]
+    errors, seen = [], set()
+    for i, job in enumerate(cfg["jobs"]):
+        where = f"jobs[{i}]"
+        if not isinstance(job, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        jid = job.get("id")
+        if not isinstance(jid, str) or not re.fullmatch(r"[a-z0-9_]{1,40}", jid):
+            errors.append(f"{where}: id must match [a-z0-9_]{{1,40}}")
+        elif jid in seen:
+            errors.append(f"{where}: duplicate id {jid}")
+        else:
+            seen.add(jid)
+            where = f"job {jid}"
+        try:
+            resolve_cmd(job.get("cmd"))
+            cmd = job["cmd"]
+            if cmd[0] == "python3":
+                script = cmd[1] if len(cmd) > 1 else ""
+                if not script or os.path.isabs(script) or ".." in script.split("/") or not os.path.isfile(os.path.join(repo, script)):
+                    errors.append(f"{where}: script {script!r} not found in the repository")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{where}: {e}")
+        for key in ("every_minutes", "timeout_minutes"):
+            v = job.get(key)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                errors.append(f"{where}: {key} must be a positive number")
+        if "heavy" in job and not isinstance(job["heavy"], bool):
+            errors.append(f"{where}: heavy must be true or false")
+        if "guard_retry_minutes" in job:
+            v = job["guard_retry_minutes"]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                errors.append(f"{where}: guard_retry_minutes must be a positive number")
+    return errors
+
+
+def controllo() -> int:
+    errors, warnings = [], []
+    deployed = deployed_info()
+    if not deployed.get("commit"):
+        warnings.append("DEPLOYED missing or without commit= (repo_sha will be 'unknown')")
+    cfg = read_json(os.path.join(REPO, "jobs.json"), None)
+    errors += validate_jobs(cfg)
+    th, problems = guard.thresholds(cfg.get("guard") if isinstance(cfg, dict) else None)
+    errors += problems
+    for sub in ("agent", "fleet"):
+        d = os.path.join(REPO, sub)
+        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            if name.endswith(".py"):
+                p = os.path.join(d, name)
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        compile(f.read(), p, "exec")
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"{sub}/{name}: {e}")
+    if sys.version_info < (3, 9):
+        errors.append(f"python {sys.version.split()[0]} < 3.9")
+    sample = guard.Probe(STATE).sample()
+    for k in ("disk_free_gb", "mem_free_pct", "pageouts", "swap_used_mb", "load1"):
+        if sample.get(k) is None:
+            warnings.append(f"guard: {k} not measurable on this machine")
+    out = {"ok": not errors, "repo": REPO, "state": STATE, "data": DATA, "repo_sha": repo_sha(deployed),
+           "python": sys.version.split()[0], "jobs": [j.get("id") for j in cfg["jobs"]] if isinstance(cfg, dict) and isinstance(cfg.get("jobs"), list) else [],
+           "guard": th, "measured": {k: sample.get(k) for k in ("disk_free_gb", "mem_free_pct", "swap_used_mb", "load1")},
+           "errors": errors, "warnings": warnings}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0 if not errors else 1
+
+
+# ------------------------------------------------------------------------------------------------- tick
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--controllo"]:
+        return controllo()
+    if args:
+        print("usage: ops_agent.py [--controllo]", file=sys.stderr)
+        return 2
     os.makedirs(STATE, exist_ok=True)
     rotate_logs()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _on_term)
     lock = open(os.path.join(STATE, "agent.lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -363,7 +660,7 @@ def main() -> int:
         print("another tick is running — exit", flush=True)
         return 0
     tick_started = time.time()
-    deadline = tick_started + 50 * 60   # a tick never outlives its launchd interval by much
+    deadline = tick_started + TICK_BUDGET_S
     state_path = os.path.join(STATE, "state.json")
     state = read_json(state_path, {})
     if not isinstance(state, dict):
@@ -374,21 +671,24 @@ def main() -> int:
             pass
         state = {}
     state["tick_started"] = now_iso()
-    launcher = read_json(os.path.join(STATE, "launcher.json"), {})
-    status = Status(launcher)
-    status.publish()   # early heartbeat even if a job then runs for 50 minutes
     jobs_cfg = read_json(os.path.join(REPO, "jobs.json"), None)
+    th, problems = guard.thresholds(jobs_cfg.get("guard") if isinstance(jobs_cfg, dict) else None)
+    grd = Guard(th)
+    status = Status(grd.sample(), th, problems)
+    status.priv["jobs"] = state.setdefault("jobs", {})
+    status.publish()   # early heartbeat even if a job then runs for 50 minutes
+    cleanup_legacy_public()
     try:
-        run_commands(state, status, state_path)
+        run_commands(state, status, state_path, grd)
         write_json_atomic(state_path, state)
-        run_jobs(state, jobs_cfg, status, deadline)
+        run_jobs(state, jobs_cfg, status, deadline, grd)
     except Exception as e:  # noqa: BLE001
         log(f"tick error: {e!r}")
-        status.doc["errors"].append(f"tick error: {e!r}")
+        status.priv["errors"].append(f"tick error: {e!r}")
     state["tick_finished"] = now_iso()
     write_json_atomic(state_path, state)
-    status.doc["tick_finished"] = state["tick_finished"]
-    status.doc["tick_duration_s"] = round(time.time() - tick_started)
+    status.priv["tick_finished"] = state["tick_finished"]
+    status.priv["tick_duration_s"] = round(time.time() - tick_started)
     status.publish()
     return 0
 

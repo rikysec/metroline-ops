@@ -12,8 +12,8 @@ sees every city as soon as it is done. A busy Overpass (429/503/504/timeouts on 
 User-Agent ends the run early: the next run tries again. The run never schedules work past its deadline (the bake
 reads `poi_bake.DEADLINE`), so the agent's timeout never kills it mid-city. Standard library only.
 
-Paths (overridable by env, set by the agent): METROLINE_OPS_REPO (this repo), METROLINE_OPS_STATE (~/metroline-ops-state),
-METROLINE_DATA (~/metroline-data/demand — the folder Caddy serves as /demand/).
+Paths: fleet/mtl_paths.py (env set by the agent: METROLINE_OPS_STATE, default ~/mtld/state; METROLINE_DATA, default
+~/mtld/data/demand — the folder Caddy serves as /demand/).
 """
 from __future__ import annotations
 
@@ -28,11 +28,10 @@ from datetime import date, datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import poi_bake  # noqa: E402
+import mtl_paths  # noqa: E402
 
-HOME = os.path.expanduser("~")
-REPO = os.environ.get("METROLINE_OPS_REPO", os.path.dirname(HERE))
-STATE = os.environ.get("METROLINE_OPS_STATE", os.path.join(HOME, "metroline-ops-state"))
-DATA = os.environ.get("METROLINE_DATA", os.path.join(HOME, "metroline-data", "demand"))
+_PATHS = mtl_paths.resolve()
+REPO, STATE, DATA = _PATHS["repo"], _PATHS["state"], _PATHS["data"]
 WORK = os.path.join(STATE, "poi_work")
 STATE_FILE = os.path.join(STATE, "poi_fleet.json")
 SUMMARY_FILE = os.path.join(STATE, "poi_fleet_summary.json")
@@ -231,7 +230,7 @@ def main():
             continue
         src = os.path.join(WORK, f"poi_{c['id']}.json.gz")
         dst = os.path.join(DATA, f"poi_{c['id']}.json.gz")
-        os.replace(src, dst)   # same volume (both under $HOME): an atomic rename, never a half-written served file
+        os.replace(src, dst)   # same volume (both under ~/mtld): an atomic rename, never a half-written served file
         st.update(generated=now_iso(), count=r["count"], visitorsPerDay=r["visitorsPerDay"], osmElements=r["osmElements"],
                   dropped=r["dropped"], bytes=os.path.getsize(dst))
         st.pop("error", None)

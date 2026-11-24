@@ -13,11 +13,13 @@ of that tile is baked from local windows (/vsizip). Jobs total: the pinned citie
 employmentTotal; the others use Σresidents × (1 − share 0–14) × employment-to-population ratio × 1.4 (World Bank
 SP.POP.0014.TO.ZS / SL.EMP.TOTL.SP.ZS, cached a year; MAPE 13 % on the 8 reference cities). Terrain reads GLO-30
 and WorldCover windows over HTTPS (no Overpass). Files land in the served folder atomically; cities.json is rebuilt
-after every city. Never schedules work past its deadline. Raster I/O needs numpy + rasterio: the script creates a
-venv in the state dir on first run (Xcode CLT python 3.9, pinned wheels, no sudo) and re-executes itself there.
+after every city. Never schedules work past its deadline. Raster I/O needs numpy + rasterio: on the data host the
+agent's own interpreter is the deployed Python 3.11 environment (fleet/requirements-fleet.txt) and already has them;
+anywhere else the script creates a venv in the state dir on first run (pinned wheels of requirements-bake.txt, no
+sudo) and re-executes itself there.
 
-Paths (env, set by the agent): METROLINE_OPS_REPO, METROLINE_OPS_STATE (~/metroline-ops-state), METROLINE_DATA
-(~/metroline-data/demand). GHSL R2023A © European Commission, JRC — CC BY 4.0; WorldCover © ESA — CC BY 4.0;
+Paths: fleet/mtl_paths.py (env set by the agent: METROLINE_OPS_STATE, default ~/mtld/state; METROLINE_DATA, default
+~/mtld/data/demand). GHSL R2023A © European Commission, JRC — CC BY 4.0; WorldCover © ESA — CC BY 4.0;
 GLO-30 © DLR/Airbus via Copernicus.
 """
 from __future__ import annotations
@@ -40,10 +42,10 @@ from datetime import datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-HOME = os.path.expanduser("~")
-REPO = os.environ.get("METROLINE_OPS_REPO", os.path.dirname(HERE))
-STATE = os.environ.get("METROLINE_OPS_STATE", os.path.join(HOME, "metroline-ops-state"))
-DATA = os.environ.get("METROLINE_DATA", os.path.join(HOME, "metroline-data", "demand"))
+import mtl_paths  # noqa: E402
+
+_PATHS = mtl_paths.resolve()
+REPO, STATE, DATA = _PATHS["repo"], _PATHS["state"], _PATHS["data"]
 VENV = os.path.join(STATE, "venv")
 TILE_CACHE = os.path.join(STATE, "ghsl_tiles")
 STATE_FILE = os.path.join(STATE, "ghsl_fleet.json")
@@ -125,9 +127,20 @@ def ensure_venv():
     return py
 
 
+def have_raster_libs():
+    """True when this interpreter already has numpy + rasterio (the deployed environment on the data host)."""
+    try:
+        import numpy  # noqa: F401
+        import rasterio  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def reexec_in_venv():
-    """Raster libraries live in the venv: when started by the agent's interpreter, switch to the venv's."""
-    if os.environ.get("METROLINE_FLEET_IN_VENV") == "1":
+    """Raster libraries live in a venv: the deployed environment already has them (nothing to do); otherwise create
+    the state-dir venv and switch to its interpreter."""
+    if os.environ.get("METROLINE_FLEET_IN_VENV") == "1" or have_raster_libs():
         return
     py = ensure_venv()
     env = dict(os.environ, METROLINE_FLEET_IN_VENV="1")
