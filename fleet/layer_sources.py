@@ -97,7 +97,8 @@ INDEX_MAX_AGE_S = 7 * 86400
 SMALL_MAX_BYTES = 64 * 1024          # .md5 files
 TILE_CACHE_MAX_BYTES = 1024 * MB
 RETRY_CODES = (429, 500, 502, 503, 504)
-ERROR_RETRY_S = 6 * 3600             # a source that failed is tried again after this long
+ERROR_RETRY_S = 6 * 3600             # a source that failed is tried again after this long ...
+ERROR_BACKOFF = (1, 4, 12)           # ... times this, by consecutive failures: 6 h, 24 h, then every 72 h
 DISK_RECHECK_BYTES = 256 * MB        # during a download, free disk is checked again every this many bytes
 WINDOW_HEADER_BYTES = 64 * 1024      # charged per remote raster opened (headers, IFDs, chunk index)
 CLIP_RESERVE_S = 8 * 60              # an OSM clip is not started with less than this left (it would be cut) ...
@@ -817,7 +818,9 @@ def needs_run(entry, version, refresh_days, now, intact):
         return False, "up to date"
     if st == "error":
         last = parse_iso(entry.get("lastAttempt", "")) or 0
-        if now - last < ERROR_RETRY_S:
+        n = entry.get("failures")
+        n = n if isinstance(n, int) and n > 0 else 1
+        if now - last < ERROR_RETRY_S * ERROR_BACKOFF[min(n, len(ERROR_BACKOFF)) - 1]:
             return False, "failed recently: retried later"
     return True, st or "never fetched"
 
@@ -1302,9 +1305,14 @@ class Job:
             m.save()
 
     def fail(self, cid, sid, ex):
+        """Recorded as an error and retried later, with a longer wait after each consecutive failure (needs_run): a
+        failure that repeats (a clip out of memory, a file that cannot be read) costs a retry every 72 h, not every run.
+        A success (done) starts the count again."""
         m = self.manifests[cid]
         e = dict(m.entry(sid))
-        e.update({"status": "error", "error": f"{type(ex).__name__}: {ex}"[:400], "lastAttempt": now_iso()})
+        n = e.get("failures")
+        e.update({"status": "error", "error": f"{type(ex).__name__}: {ex}"[:400], "lastAttempt": now_iso(),
+                  "failures": (n if isinstance(n, int) and n > 0 else 0) + 1})
         m.set(sid, e)
         m.save()
         print(f"  ERROR {cid}/{sid}: {e['error']}", flush=True)

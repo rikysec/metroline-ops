@@ -384,6 +384,13 @@ def test_manifest_and_needs_run(ls, tmp_path):
     assert ls.needs_run(err, v, 0, now + 60, True)[0] is False
     assert ls.needs_run(err, v, 0, now + ls.ERROR_RETRY_S + 1, True)[0] is True
     assert ls.needs_run({"status": "waiting"}, v, 0, now, True)[0] is True
+    # repeated failures back off: 6 h, then 24 h, then every 72 h (a failure that repeats is not retried every run)
+    again = dict(err, failures=2)
+    assert ls.needs_run(again, v, 0, now + ls.ERROR_RETRY_S + 1, True)[0] is False
+    assert ls.needs_run(again, v, 0, now + 4 * ls.ERROR_RETRY_S + 1, True)[0] is True
+    stuck = dict(err, failures=9)
+    assert ls.needs_run(stuck, v, 0, now + 4 * ls.ERROR_RETRY_S + 1, True)[0] is False
+    assert ls.needs_run(stuck, v, 0, now + 12 * ls.ERROR_RETRY_S + 1, True)[0] is True
 
 
 def test_every_source_has_a_licence_and_attribution(ls):
