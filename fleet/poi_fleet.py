@@ -5,6 +5,13 @@ the catalogue the app reads (poi_cities.json) up to date. Designed to be called 
 time budget; it is resumable, idempotent and polite to Overpass/Wikidata.
 
     python3 fleet/poi_fleet.py [--budget-minutes 50] [--max-cities 35] [--refresh-days 90] [--only id,id]
+                               [--adopt-only] [--allow-catalogue-shrink]
+
+Served poi_<city>.json.gz files the state does not know (a seeded folder) are adopted first, with the bake stamp they
+were served with: the 'generated' of the served poi_cities.json, else the file's own date, else its modification time
+(never "today"), so the 90-day refresh keeps its original schedule and no Overpass query is spent on an adopted city
+before it is due. --adopt-only does just that. poi_cities.json is never rewritten when it would list fewer cities or
+fewer baked cities than the served one (unless --allow-catalogue-shrink): the run reports it and exits with 3.
 
 Order of work: never-baked cities by rank first, then the ones whose bake is older than --refresh-days (oldest first).
 After each city the file is moved atomically into the served folder and poi_cities.json is regenerated, so the app
@@ -23,7 +30,7 @@ import json
 import os
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -79,8 +86,32 @@ def days_since(iso):
         return 10**6
 
 
-def write_catalogue(cities, state):
-    """poi_cities.json — what the app downloads first: every city of the fleet with its bake stamp (null = not yet)."""
+class CatalogueShrink(Exception):
+    """A rewrite of poi_cities.json would drop cities, or baked cities, that the served one lists."""
+
+
+def served_catalogue():
+    """{id: entry} of the served poi_cities.json, or {} when it is absent or unreadable."""
+    doc = read_json(os.path.join(DATA, "poi_cities.json"), None)
+    out = {}
+    if isinstance(doc, dict) and isinstance(doc.get("cities"), list):
+        for e in doc["cities"]:
+            if isinstance(e, dict) and isinstance(e.get("id"), str):
+                out.setdefault(e["id"], e)
+    return out
+
+
+def _is_iso(value):
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def write_catalogue(cities, state, allow_shrink=False):
+    """poi_cities.json — what the app downloads first: every city of the fleet with its bake stamp (null = not yet).
+    Raises CatalogueShrink (nothing written) when a city, or a baked city, of the served catalogue would be lost."""
     out = []
     for c in cities:
         st = state.get("cities", {}).get(c["id"], {})
@@ -91,6 +122,12 @@ def write_catalogue(cities, state):
             "visitorsPerDay": st.get("visitorsPerDay"),
         })
     baked = sum(1 for e in out if e["generated"])
+    ids = {e["id"] for e in out}
+    baked_ids = {e["id"] for e in out if e["generated"]}
+    lost = [cid for cid, e in served_catalogue().items() if cid not in ids or (e.get("generated") and cid not in baked_ids)]
+    if lost and not allow_shrink:
+        raise CatalogueShrink(f"poi_cities.json NOT rewritten: it would drop {len(lost)} served (or baked) cities "
+                              f"({', '.join(lost[:5])}{'…' if len(lost) > 5 else ''}); --allow-catalogue-shrink forces it")
     doc = {"schemaVersion": CATALOGUE_SCHEMA, "updated": now_iso(), "baked": baked, "total": len(out),
            "source": "GeoNames cities15000 (CC BY 4.0); OpenStreetMap contributors (ODbL); Wikidata (CC0)",
            "cities": out}
@@ -124,7 +161,10 @@ def prune_osm_cache():
 
 
 def adopt_served_files(cities, state):
-    """Files already in the served folder but unknown to the state (the first 8 cities copied by hand) count as baked."""
+    """Files already in the served folder but unknown to the state (a seeded folder, or the first 8 cities copied by
+    hand) count as baked, with the stamp they were served with (see the docstring). Returns the adopted ids."""
+    served = served_catalogue()
+    adopted = []
     for c in cities:
         p = os.path.join(DATA, f"poi_{c['id']}.json.gz")
         st = state["cities"].setdefault(c["id"], {})
@@ -133,13 +173,25 @@ def adopt_served_files(cities, state):
         try:
             with gzip.open(p, "rt", encoding="utf-8") as f:
                 doc = json.load(f)
-            gen = str(doc.get("generated") or date.today())
-            if "T" not in gen:
-                gen += "T00:00:00Z"
-            st.update(generated=gen, count=len(doc.get("pois", [])),
-                      visitorsPerDay=sum(x.get("visitorsPerDay", 0) for x in doc.get("pois", [])), adopted=True)
+            if not isinstance(doc, dict) or not isinstance(doc.get("pois"), list):
+                raise ValueError("no pois list")
+            if doc.get("cityId") not in (None, c["id"]):
+                raise ValueError(f"cityId {doc.get('cityId')!r}")
+            gen = (served.get(c["id"]) or {}).get("generated")
+            if not _is_iso(gen):
+                gen = str(doc.get("generated") or "")
+                if len(gen) == 10 and _is_iso(gen + "T00:00:00Z"):
+                    gen += "T00:00:00Z"
+                elif not _is_iso(gen):
+                    gen = datetime.fromtimestamp(os.path.getmtime(p), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            st.update(generated=gen, count=len(doc["pois"]),
+                      visitorsPerDay=sum(x.get("visitorsPerDay", 0) for x in doc["pois"] if isinstance(x, dict)),
+                      adopted=True)
+            st.pop("error", None)
+            adopted.append(c["id"])
         except Exception as e:  # noqa: BLE001
             st["error"] = f"unreadable served file: {e}"
+    return adopted
 
 
 def build_queue(cities, state, only, refresh_days, max_cities):
@@ -170,6 +222,9 @@ def main():
     ap.add_argument("--refresh-days", type=int, default=90)
     ap.add_argument("--only", default=None, help="comma-separated ids to (re)bake now, ignoring the schedule")
     ap.add_argument("--catalogue-only", action="store_true", help="just rewrite poi_cities.json and exit")
+    ap.add_argument("--adopt-only", action="store_true", help="adopt the served files into the state and stop")
+    ap.add_argument("--allow-catalogue-shrink", action="store_true",
+                    help="let poi_cities.json drop cities (or baked cities) the served one lists")
     a = ap.parse_args()
 
     os.makedirs(WORK, exist_ok=True)
@@ -179,10 +234,25 @@ def main():
     state = read_json(STATE_FILE, {"cities": {}})
     if not isinstance(state, dict) or not isinstance(state.get("cities"), dict):
         state = {"cities": {}}
-    adopt_served_files(cities, state)
+    adopted = adopt_served_files(cities, state)
+    if adopted:
+        write_json_atomic(STATE_FILE, state)
+        print(f"adopted {len(adopted)} served POI files into the state", flush=True)
+
+    if a.adopt_only:
+        write_json_atomic(STATE_FILE, state)
+        s = write_summary(state, cities, f"adopted {len(adopted)} served POI files")
+        print(f"adoption: {len(adopted)} adopted; baked {s['baked']}/{s['total']}; oldest bake {s['oldest_bake']}")
+        return 0
 
     if a.catalogue_only:
-        n = write_catalogue(cities, state)
+        try:
+            n = write_catalogue(cities, state, a.allow_catalogue_shrink)
+        except CatalogueShrink as e:
+            write_json_atomic(STATE_FILE, state)
+            write_summary(state, cities, str(e))
+            print(str(e))
+            return 3
         write_json_atomic(STATE_FILE, state)
         write_summary(state, cities, f"catalogue rewritten ({n} baked)")
         print(f"catalogue: {n}/{len(cities)} baked")
@@ -191,7 +261,18 @@ def main():
     queue = build_queue(cities, state, a.only, a.refresh_days, a.max_cities)
     deadline = time.time() + a.budget_minutes * 60
     poi_bake.DEADLINE = deadline + 5 * 60   # in-flight retries may spill a little past the budget, never past the agent's timeout
-    done, note = [], ""
+    done, note, refused = [], "", ""
+
+    def catalogue():
+        nonlocal refused
+        try:
+            return write_catalogue(cities, state, a.allow_catalogue_shrink)
+        except CatalogueShrink as e:
+            if not refused:
+                print("  " + str(e), flush=True)
+            refused = str(e)
+            return None
+
     state["last_run"] = now_iso()
     touched_network = False
     for c in queue:
@@ -238,16 +319,19 @@ def main():
         done.append(c["id"])
         state["last_cities"] = done[-20:]
         write_json_atomic(STATE_FILE, state)
-        write_catalogue(cities, state)
+        catalogue()
 
     if not note:
         note = f"{len(done)} baked" if queue else "nothing due"
     write_json_atomic(STATE_FILE, state)
-    baked = write_catalogue(cities, state)
+    baked = catalogue()
+    if refused:
+        note += "; " + refused
     prune_osm_cache()
     s = write_summary(state, cities, note)
-    print(f"run: {note}; catalogue {baked}/{len(cities)} baked; failed {s['failed']}", flush=True)
-    return 0
+    print(f"run: {note}; catalogue {baked if baked is not None else 'NOT rewritten'}/{len(cities)} baked; "
+          f"failed {s['failed']}", flush=True)
+    return 3 if refused else 0
 
 
 if __name__ == "__main__":

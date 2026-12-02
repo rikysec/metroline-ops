@@ -6,6 +6,26 @@ ghsl_fleet.py — bakes the REAL-DATA files of the world's most populous cities 
     cities.json             the catalogue the app downloads first (the 8 hand-baked cities verbatim + every baked city)
 
     python3 fleet/ghsl_fleet.py [--budget-minutes 50] [--max-cities 60] [--only id,id] [--catalogue-only]
+                                [--adopt-only] [--rebake-outdated] [--allow-catalogue-shrink]
+
+Served files the state does not know (a seeded folder: the snapshot of the previous host copied in by the deploy
+tool) are ADOPTED before anything else: for every non-pinned city whose grid_<id>.json.gz and terrain_<id>.json.gz
+are served, gunzip, decode, carry their own cityId and lie on the same geometry, the state is rebuilt from the files
+(cells, residents and jobs totals, water cells, sizes) and from the served cities.json entry, kept verbatim as the
+catalogue entry (its 'generated' and 'bakeVersion' when present; otherwise the grid file's modification time and
+LEGACY_BAKE_VERSION). An adopted city is baked: it is never queued again because of the move. --adopt-only does just
+that (private state only, no served file changes).
+
+Bake-version rule: a city baked here with an older BAKE_VERSION is due again (bumping BAKE_VERSION re-bakes the
+fleet, as before). An ADOPTED city keeps the version its files carry (files without one count as
+LEGACY_BAKE_VERSION, the only version that ever existed until December 2026) and is re-baked for an older version
+only when --rebake-outdated is given (a deliberate, gradual run: --max-cities still applies). So moving the data
+host never starts a mass re-bake on its own; the summary counts the outdated adopted cities.
+
+Catalogue guard: cities.json is never rewritten when the new list would drop a city the served one lists (fewer
+cities, or an id missing), unless --allow-catalogue-shrink; the refusal is printed and the run exits with 3 (the
+agent reports it as ko) while every baked file stays served. An unchanged catalogue is not rewritten (its
+modification time, hence Caddy's ETag, stays stable).
 
 How: cities are grouped by the GHSL WGS84 tile(s) their bbox touches (348 land tiles of 10°×10°, fleet/ghsl_tiles_4326.json);
 per tile the two zips are downloaded once (POP up to ~340 MB, NRES ≤ 15 MB; HTTP Range resume) and every queued city
@@ -51,7 +71,9 @@ TILE_CACHE = os.path.join(STATE, "ghsl_tiles")
 STATE_FILE = os.path.join(STATE, "ghsl_fleet.json")
 SUMMARY_FILE = os.path.join(STATE, "ghsl_fleet_summary.json")
 WB_FILE = os.path.join(STATE, "worldbank.json")
-BAKE_VERSION = 1                 # bump to re-bake every non-pinned city with new rules
+BAKE_VERSION = 1                 # bump to re-bake every non-pinned city baked here with new rules (see the docstring)
+LEGACY_BAKE_VERSION = 1          # version of a served file that carries none (every fleet file baked until Dec 2026)
+GEOMETRY = ("originLat", "originLon", "dLat", "dLon", "nRows", "nCols", "cellSizeM")
 TILE_CACHE_MAX_BYTES = 3 * 1024 ** 3
 CITY_RESERVE_S = 6 * 60          # do not start a city with less than this left (a POP tile download can take minutes)
 JRC = "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL"
@@ -348,8 +370,119 @@ def bake_city(city, tiles, wb, pinned_emp, deadline):
     }
 
 
-def write_catalogue(pinned, cities, state):
-    """cities.json: the 8 pinned entries verbatim first, then every baked fleet city (CityInfo shape)."""
+# ---------------------------------------------------------------------------------------------- adoption
+class CatalogueShrink(Exception):
+    """A rewrite of cities.json would drop cities that the served one lists."""
+
+
+def _is_iso(value):
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _version(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
+
+
+def _load_gz_json(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    return len(raw), json.loads(gzip.decompress(raw))
+
+
+def served_catalogue():
+    """{id: entry} of the served cities.json (first entry per id), or {} when it is absent or unreadable."""
+    doc = read_json(os.path.join(DATA, "cities.json"), None)
+    out = {}
+    if isinstance(doc, list):
+        for e in doc:
+            if isinstance(e, dict) and isinstance(e.get("id"), str):
+                out.setdefault(e["id"], e)
+    return out
+
+
+def adopt_city(city, served_entry, tiles):
+    """State entry rebuilt from the served grid + terrain of one city (raises ValueError when they do not check out)."""
+    cid = city["id"]
+    grid_path = os.path.join(DATA, f"grid_{cid}.json.gz")
+    grid_bytes, g = _load_gz_json(grid_path)
+    terrain_bytes, t = _load_gz_json(os.path.join(DATA, f"terrain_{cid}.json.gz"))
+    if g.get("cityId") != cid or t.get("cityId") != cid:
+        raise ValueError(f"cityId grid {g.get('cityId')!r} / terrain {t.get('cityId')!r}")
+    n = int(g["nRows"]) * int(g["nCols"])
+    if n <= 0 or any(not isinstance(x.get(k), list) or len(x[k]) != n
+                     for x, k in ((g, "residents"), (g, "jobs"), (t, "elevation"), (t, "water"))):
+        raise ValueError(f"layers not sized nRows x nCols = {n}")
+    diff = [k for k in GEOMETRY if g.get(k) != t.get(k)]
+    if diff:
+        raise ValueError(f"terrain geometry differs from the grid on {diff}")
+    if served_entry is not None:
+        bbox, center = served_entry.get("bbox"), served_entry.get("center")
+        if not (isinstance(bbox, list) and len(bbox) == 4 and isinstance(center, list) and len(center) == 2):
+            raise ValueError("served cities.json entry without bbox/center")
+        entry = served_entry                                      # verbatim: the app keeps seeing the same entry
+    else:
+        import ghsl_bake
+        entry = ghsl_bake.city_summary({"id": cid, "name": city["name"], "country": city.get("country"),
+                                        "bbox": city["bbox"]}, g)
+    gen = (served_entry or {}).get("generated")
+    gen = gen if _is_iso(gen) else datetime.fromtimestamp(os.path.getmtime(grid_path), timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    version = _version((served_entry or {}).get("bakeVersion")) or _version(g.get("bakeVersion")) or LEGACY_BAKE_VERSION
+    return {
+        "generated": gen, "bakeVersion": version, "adopted": now_iso(), "tiles": tiles_for_bbox(tiles, city["bbox"]),
+        "residents": int(sum(g["residents"])), "jobs": int(sum(g["jobs"])), "jobsSource": "adopted", "cells": n,
+        "gridBytes": grid_bytes, "terrainBytes": terrain_bytes, "waterCells": sum(1 for w in t["water"] if w),
+        "catalogue": entry,
+    }
+
+
+def adopt_served_files(cities, pinned_ids, state, tiles):
+    """Every non-pinned city with no bake in the state and both files served is adopted (see the docstring).
+    Returns (adopted ids, ids whose served files do not check out: they stay due and get re-baked)."""
+    served = served_catalogue()
+    adopted, failed = [], []
+    for c in cities:
+        cid = c["id"]
+        if cid in pinned_ids or (state["cities"].get(cid) or {}).get("generated"):
+            continue
+        if not (os.path.exists(os.path.join(DATA, f"grid_{cid}.json.gz"))
+                and os.path.exists(os.path.join(DATA, f"terrain_{cid}.json.gz"))):
+            continue
+        st = state["cities"].setdefault(cid, {})
+        try:
+            entry = adopt_city(c, served.get(cid), tiles)
+        except Exception as e:  # noqa: BLE001 — one bad file never blocks the others
+            st["error"] = f"adoption: {type(e).__name__}: {e}"[:300]
+            failed.append(cid)
+            continue
+        st.update(entry)
+        st.pop("error", None)
+        adopted.append(cid)
+    return adopted, failed
+
+
+def due_for_bake(city, st, pinned_ids, rebake_outdated=False):
+    """Never-baked cities; cities baked here with an older BAKE_VERSION; adopted ones with an older version only on
+    request. Pinned cities never; a city that failed today waits for tomorrow."""
+    if city["id"] in pinned_ids:
+        return False
+    if st.get("error") and st.get("last_attempt", "") > now_iso()[:10]:
+        return False
+    if not st.get("generated"):
+        return True
+    if st.get("bakeVersion", 0) < BAKE_VERSION:
+        return not st.get("adopted") or rebake_outdated
+    return False
+
+
+def write_catalogue(pinned, cities, state, allow_shrink=False):
+    """cities.json: the 8 pinned entries verbatim first, then every baked fleet city (CityInfo shape). Raises
+    CatalogueShrink (nothing written) when the new list would drop a city the served one lists; an unchanged
+    catalogue is left alone."""
     out = list(pinned)
     seen = {c["id"] for c in out}
     for c in cities:
@@ -359,7 +492,20 @@ def write_catalogue(pinned, cities, state):
         entry = dict(st["catalogue"])
         entry["name"] = c["name"]
         out.append(entry)
-    write_json_atomic(os.path.join(DATA, "cities.json"), out, compact=True)
+    path = os.path.join(DATA, "cities.json")
+    new_ids = {e.get("id") for e in out}
+    lost = [cid for cid in served_catalogue() if cid not in new_ids]
+    if lost and not allow_shrink:
+        raise CatalogueShrink(f"cities.json NOT rewritten: it would drop {len(lost)} served cities "
+                              f"({', '.join(lost[:5])}{'…' if len(lost) > 5 else ''}); --allow-catalogue-shrink forces it")
+    blob = (json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        with open(path, "rb") as f:
+            if f.read() == blob:
+                return len(out)
+    except OSError:
+        pass
+    write_bytes_atomic(path, blob)
     return len(out)
 
 
@@ -373,7 +519,9 @@ def write_summary(state, cities, note):
         cache_mb = 0
     summary = {"updated": now_iso(), "total": len(cities), "baked": len(baked), "failed": len(failed), "last_run": state.get("last_run"),
                "last_note": note, "last_cities": state.get("last_cities", []), "recent_failures": dict(list(failed.items())[-10:]),
-               "tile_cache_mb": cache_mb, "bake_version": BAKE_VERSION}
+               "tile_cache_mb": cache_mb, "bake_version": BAKE_VERSION,
+               "adopted": sum(1 for v in baked if v.get("adopted")),
+               "outdated_adopted": sum(1 for v in baked if v.get("adopted") and v.get("bakeVersion", 0) < BAKE_VERSION)}
     write_json_atomic(SUMMARY_FILE, summary)
     return summary
 
@@ -386,8 +534,13 @@ def main():
     ap.add_argument("--max-cities", type=int, default=60)
     ap.add_argument("--only", default=None)
     ap.add_argument("--catalogue-only", action="store_true")
+    ap.add_argument("--adopt-only", action="store_true", help="adopt the served files into the state and stop")
+    ap.add_argument("--rebake-outdated", action="store_true",
+                    help="also queue adopted cities whose files carry an older BAKE_VERSION")
+    ap.add_argument("--allow-catalogue-shrink", action="store_true",
+                    help="let cities.json drop cities the served one lists")
     a = ap.parse_args()
-    if not a.catalogue_only:
+    if not (a.catalogue_only or a.adopt_only):
         reexec_in_venv()
 
     os.makedirs(DATA, exist_ok=True)
@@ -400,14 +553,31 @@ def main():
     state = read_json(STATE_FILE, {"cities": {}})
     if not isinstance(state, dict) or not isinstance(state.get("cities"), dict):
         state = {"cities": {}}
+    tiles = load_tiles()
+
+    adopted, not_adopted = adopt_served_files(cities, pinned_ids, state, tiles)
+    if adopted or not_adopted:
+        write_json_atomic(STATE_FILE, state)
+        print(f"adopted {len(adopted)} served cities into the state"
+              + (f"; {len(not_adopted)} with served files that do not check out (due again): {not_adopted[:10]}"
+                 if not_adopted else ""), flush=True)
+    if a.adopt_only:
+        s = write_summary(state, cities, f"adopted {len(adopted)} served cities ({len(not_adopted)} not adoptable)")
+        print(f"adoption: {len(adopted)} adopted, {len(not_adopted)} not adoptable; baked {s['baked']}/{s['total']}; "
+              f"outdated adopted {s['outdated_adopted']}")
+        return 1 if not_adopted else 0
 
     if a.catalogue_only:
-        n = write_catalogue(pinned, cities, state)
+        try:
+            n = write_catalogue(pinned, cities, state, a.allow_catalogue_shrink)
+        except CatalogueShrink as e:
+            write_summary(state, cities, str(e))
+            print(str(e))
+            return 3
         write_summary(state, cities, f"catalogue rewritten ({n} cities)")
         print(f"catalogue: {n} cities")
         return 0
 
-    tiles = load_tiles()
     wb = worldbank()
     deadline = time.time() + a.budget_minutes * 60
     # queue: --only, else never-baked (or baked with an older BAKE_VERSION) by rank, pinned cities excluded
@@ -419,14 +589,7 @@ def main():
             raise SystemExit(f"--only: unknown ids {unknown}")
         queue = [known[w] for w in want]
     else:
-        def due(c):
-            st = state["cities"].get(c["id"], {})
-            if c["id"] in pinned_ids:
-                return False
-            if st.get("error") and st.get("last_attempt", "") > now_iso()[:10]:   # failed today: tomorrow
-                return False
-            return not st.get("generated") or st.get("bakeVersion", 0) < BAKE_VERSION
-        queue = [c for c in cities if due(c)]
+        queue = [c for c in cities if due_for_bake(c, state["cities"].get(c["id"], {}), pinned_ids, a.rebake_outdated)]
         # tile-first order: cities sharing the first tile of the best-ranked pending city go together
         order = {}
         for c in queue:
@@ -435,7 +598,18 @@ def main():
         groups = sorted(order.values(), key=lambda g: min(x.get("rank", 10**6) for x in g))
         queue = [c for g in groups for c in g][: a.max_cities]
 
-    done, note = [], ""
+    done, note, refused = [], "", ""
+
+    def catalogue():
+        nonlocal refused
+        try:
+            return write_catalogue(pinned, cities, state, a.allow_catalogue_shrink)
+        except CatalogueShrink as e:
+            if not refused:
+                print("  " + str(e), flush=True)
+            refused = str(e)
+            return None
+
     state["last_run"] = now_iso()
     for c in queue:
         if time.time() > deadline - CITY_RESERVE_S:
@@ -452,21 +626,24 @@ def main():
             st["error"] = f"{type(e).__name__}: {e}"[:300]
             print(f"  ERROR {st['error']}", flush=True)
             continue
-        st.update(entry); st.pop("error", None)
+        st.update(entry); st.pop("error", None); st.pop("adopted", None)
         done.append(c["id"])
         state["last_cities"] = done[-20:]
         write_json_atomic(STATE_FILE, state)
-        write_catalogue(pinned, cities, state)
+        catalogue()
         print(f"  ✓ {c['id']}: {entry['residents']} residents, {entry['jobs']} jobs ({entry['jobsSource']}), {entry['cells']} cells, "
               f"grid {entry['gridBytes'] // 1024} KB, terrain {entry['terrainBytes'] // 1024} KB, water {entry['waterCells']} cells, {time.time() - t0:.0f}s", flush=True)
 
     if not note:
         note = f"{len(done)} baked" if queue else "nothing due"
     write_json_atomic(STATE_FILE, state)
-    n = write_catalogue(pinned, cities, state)
+    n = catalogue()
+    if refused:
+        note += "; " + refused
     s = write_summary(state, cities, note)
-    print(f"run: {note}; catalogue {n} cities; baked {s['baked']}/{s['total']}; failed {s['failed']}; tile cache {s['tile_cache_mb']} MB", flush=True)
-    return 0
+    print(f"run: {note}; catalogue {n if n is not None else 'NOT rewritten'} cities; baked {s['baked']}/{s['total']}; "
+          f"failed {s['failed']}; outdated adopted {s['outdated_adopted']}; tile cache {s['tile_cache_mb']} MB", flush=True)
+    return 3 if refused else 0
 
 
 if __name__ == "__main__":
