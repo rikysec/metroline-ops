@@ -90,7 +90,8 @@ UA = "MetrolineLayerSources/1.0 (+https://metroline.app)"
 MB = 1_000_000
 CLIP_MARGIN_KM = 3.0
 POINT_STEP_KM = 1.0                  # coverage test of a Geofabrik polygon: one point per km over bbox + margin
-INDEX_URL = "https://download.geofabrik.de/index-v1.json"
+GEOFABRIK = "https://download.geofabrik.de/"
+INDEX_URL = GEOFABRIK + "index-v1.json"
 INDEX_MAX_BYTES = 20 * MB
 INDEX_MAX_AGE_S = 7 * 86400
 SMALL_MAX_BYTES = 64 * 1024          # .md5 files
@@ -1200,7 +1201,7 @@ def index_features(doc):
     for f in doc.get("features", []):
         p = f.get("properties") or {}
         pbf = (p.get("urls") or {}).get("pbf")
-        if p.get("id") and pbf and pbf.startswith("https://download.geofabrik.de/") and f.get("geometry"):
+        if p.get("id") and pbf and pbf.startswith(GEOFABRIK) and f.get("geometry"):
             out.append({"id": p["id"], "parent": p.get("parent"), "pbf": pbf, "geometry": f["geometry"],
                         "bbox": geometry_bbox(f["geometry"])})
     return out

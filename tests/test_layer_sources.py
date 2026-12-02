@@ -585,3 +585,41 @@ def test_ghsl_city_across_two_tiles_keeps_the_first_clip_when_the_second_waits(l
     assert sum(1 for m, p, _, _ in server.log if m == "GET" and p == "/tile_A.zip") == gets_a   # A not fetched again
     assert not os.path.exists(os.path.join(ls.ROOT, "across", "_partial")) or \
         os.listdir(os.path.join(ls.ROOT, "across", "_partial")) == []
+
+
+@needs_osmium
+def test_osm_run_covers_a_city_with_two_extracts_merges_and_cleans_up(ls, server, tmp_path, monkeypatch):
+    import osmium
+    raw = tmp_path / "src.opl"
+    raw.write_text(OPL)
+    pbf = tmp_path / "src.osm.pbf"
+    with osmium.SimpleWriter(str(pbf), overwrite=True) as w:
+        for o in osmium.FileProcessor(str(raw)):
+            w.add(o)
+    data = pbf.read_bytes()
+    feats = []
+    for rid, geom in (("west", square(8.9, 44.9, 9.05, 45.2)), ("east", square(9.05, 44.9, 9.2, 45.2)),
+                      ("parent", square(8, 44, 10, 46))):
+        dated = f"/{rid}/{rid}-261201.osm.pbf"
+        server.redirects[f"/{rid}/{rid}-latest.osm.pbf"] = server.url + dated
+        server.files[dated] = data if rid != "parent" else b"\0" * (len(data) * 10)   # the parent is above the cap
+        server.files[dated + ".md5"] = f"{hashlib.md5(server.files[dated]).hexdigest()}  {rid}-261201.osm.pbf\n".encode()
+        feats.append({"type": "Feature", "properties": {"id": rid, "urls": {"pbf": f"{server.url}/{rid}/{rid}-latest.osm.pbf"}},
+                      "geometry": geom})
+    server.files["/index-v1.json"] = json.dumps({"type": "FeatureCollection", "features": feats}).encode()
+    monkeypatch.setattr(ls, "GEOFABRIK", server.url + "/")
+    monkeypatch.setattr(ls, "INDEX_URL", server.url + "/index-v1.json")
+    city = {"id": "twohalves", "name": "Two halves", "bbox": [45.0, 9.0, 45.1, 9.1]}
+    lim = limits(ls, cap=len(data) * 5)
+    job = ls.Job([city], ["osm"], lim, ls.Http(lim), refresh_days=90, margin_km=0)
+    job.run()
+    e = json.load(open(os.path.join(ls.ROOT, "twohalves", "sources.json")))["sources"]["osm"]
+    assert e["status"] == "done" and e["licence"] == "ODbL-1.0" and e["osmDates"] == ["2026-12-01"]
+    assert sorted(i["extract"] for i in e["inputs"]) == ["east", "west"] and all(i["md5Verified"] for i in e["inputs"])
+    got = ids(os.path.join(ls.ROOT, "twohalves", "osm.osm.pbf"))
+    assert got["w"] == {1, 3, 4} and got["r"] == {1, 2} and got["n"] == {1, 2, 3, 4, 5, 7, 8, 9, 11}
+    assert os.listdir(ls.DL_DIR) == [] and not os.path.exists(os.path.join(ls.ROOT, "twohalves", "_osm_pieces"))
+    assert not any(p.endswith("parent-261201.osm.pbf") and m == "GET" for m, p, _, _ in server.log)
+    n = len(server.log)
+    ls.Job([city], ["osm"], lim, ls.Http(lim), refresh_days=90, margin_km=0).run()        # nothing due, nothing asked
+    assert len(server.log) == n
