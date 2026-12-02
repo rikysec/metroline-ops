@@ -157,8 +157,36 @@ demand/_ops/status.json                public status: tick, heartbeat, counts, o
 Caddy serves only `.json` and `.json.gz` names under `/demand/` (plus `_ops/status.json`), with fixed content types,
 `nosniff`, a sandboxing CSP, a one-day `Cache-Control` on 200 and 304 answers only and `no-store` on everything else.
 
+## A seeded folder (moving the data host)
+
+When the served folder is copied in from another host (the deploy tool seeds a verified snapshot, then a first tick
+runs), the job state is empty but the files are there. The fleets never treat that as "nothing baked":
+
+* **Adoption.** `ghsl_fleet.py` and `poi_fleet.py` first adopt every served file the state does not know (both also
+  have `--adopt-only`, which touches only the private state). A GHSL city is adopted when its grid and terrain
+  gunzip, decode, carry their own `cityId` and share the same geometry; its state is rebuilt from the files and its
+  catalogue entry is the served `cities.json` entry, verbatim, so the rebuilt `cities.json` is byte-identical (and an
+  unchanged catalogue is not rewritten). A POI city keeps the stamp it was served with (`generated` from the served
+  `poi_cities.json`, else the file's own date, else its modification time, never "today"): the 90-day refresh keeps
+  its schedule and no Overpass query is spent on an adopted city before it is due. Files that do not check out are
+  not adopted and get baked again.
+* **Bake version.** A city baked here with an older `BAKE_VERSION` is due again, as before. An adopted city keeps the
+  version its files carry (none so far: `LEGACY_BAKE_VERSION`, 1) and is re-baked for an older version only with
+  `--rebake-outdated`, so a move never starts a mass re-bake on its own; the summary counts `outdated_adopted`.
+* **Catalogue guard.** `cities.json` is never rewritten if it would drop a city the served one lists, and
+  `poi_cities.json` never if it would drop a city or a baked city, unless `--allow-catalogue-shrink`. The run reports
+  the refusal and exits with 3 (`ko` in the status); every baked file stays served.
+
+`publish_pinned_terrain.py` already only writes a pinned terrain that is missing or different from
+`fleet/pinned_terrain/`, after checking it against the served grid; `health.py` writes only the private
+`health.json`; the agent writes only `_ops/status.json`. A seeded folder needs nothing else.
+
+`health.py` checks the cache headers of the server kit's Caddyfile: a host still running the October 2026
+Caddyfile (`public, max-age=86400` on every answer, 404s included, no `nosniff`) reports `health` as `ko`.
+
 ## Tests
 
 `python3 -m pytest tests` (pytest, standard library otherwise): the guard (parsers of the macOS tools, gate, night
 window, pageout history, sentinel), the agent on a throw-away copy (public/private split, `DEPLOYED`, heavy jobs
-stopped by the sentinel, command inbox), the shipped `jobs.json`, the paths of every script and the pinned lock.
+stopped by the sentinel, command inbox), the shipped `jobs.json`, the paths of every script and the pinned lock;
+a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps) and `health.py` against both Caddyfiles.
