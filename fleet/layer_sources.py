@@ -1,0 +1,1910 @@
+#!/usr/bin/env python3
+"""
+layer_sources.py — fetches and CLIPS, on the data host, the open data the next per-city layers need (terrain v2,
+built_, infra_, rail_, ground_: data inventory of 2 December 2026, Part C). It only fetches and clips: nothing is
+baked onto the game grid and nothing is written to the served folder. Everything lands in the PRIVATE state folder:
+
+    <state>/layer_src/<city>/
+      osm.osm.pbf                  OpenStreetMap, clipped to the city bbox + 3 km and reduced to the tags the infra_ and
+                                   rail_ layers read: highways; railways (subway, light_rail, tram, ...) with their
+                                   tunnel/bridge/layer tags; public-transport stations, stops and stop areas; rail
+                                   route relations; waterways (culverts included) and water; historic/heritage; land
+                                   use, parks, cemeteries, military, airports. No buildings. From the smallest
+                                   Geofabrik extract(s) covering the box: md5 verified, raw file deleted after the clip.
+      ghsl_<product>_<tile>.tif    windows of GHS-BUILT-S E2020, GHS-BUILT-S E1975 and GHS-BUILT-H ANBH (JRC tiles: the
+                                   grid fleet's tile scheme and zip check; tiles in a small private cache, deleted as
+                                   soon as no pending city needs them)
+      glo30_dem_<tile>.tif, glo30_wbm_<tile>.tif, worldcover_<tile>.tif
+                                   windows read over HTTPS from the public cloud-optimised GeoTIFFs (no tile download)
+      vs30_global_v1.tif           USGS global Vs30 (30"), window of the official HDF5 grid read by HTTP range requests
+      gebco_2026_<tile>.tif        GEBCO_2026 grid (15"), window of the official uncompressed GeoTIFF tiles
+      sources.json                 the manifest: per source the URLs, licence, version/date, bytes downloaded,
+                                   checksums and attribution; per file its name, size, sha256 and window
+    <state>/layer_src/sources.json the catalogue: every source with its licence and the state of every city
+
+Pelletier et al. soil/sediment thickness (ORNL DAAC, dataset 1304) sits behind a NASA Earthdata login: it is never
+downloaded here (no account, no credential). If the owner places its GeoTIFFs in <state>/layer_src/_owner/pelletier/
+they are clipped like the other rasters.
+
+    python3 fleet/layer_sources.py [--only id,id] [--sources osm,ghsl,glo30,worldcover,vs30,gebco,pelletier]
+                                   [--budget-minutes 45] [--budget-mb 2000] [--max-download-mb 1024]
+                                   [--refresh-days 90] [--cities fleet/cities.pinned.json] [--plan]
+
+Limits (all per run): a download starts only if the free disk stays above the guard's start threshold (jobs.json
+"guard", default 38 GB) plus twice the file size; no single download may exceed --max-download-mb; downloads stream
+to <name>.part and resume with HTTP Range; network use stops at --budget-mb (remote window reads are charged with an
+upper bound: whole internal blocks, uncompressed) and at the deadline; 429/5xx answers back off (Retry-After
+honoured); the User-Agent names the project, nobody's address. SIGTERM (the guard's sentinel) ends the run cleanly:
+manifests are written and .part files stay for the next run. Idempotent: a source already clipped at the current
+version is not fetched again; OpenStreetMap is refreshed after --refresh-days. --plan only looks (index + HEAD
+requests) and prints what a run would fetch, with sizes.
+
+Raster work needs numpy + rasterio, the OSM clip pyosmium (package `osmium`): all three are pinned in
+fleet/requirements-fleet.txt, so the deployed environment has them. Without them the affected sources wait, nothing
+fails. Paths: fleet/mtl_paths.py. Licences: see SOURCES below (the game is commercial: OSM layers are ODbL and stay in
+their own files; GHSL and WorldCover CC BY 4.0; Copernicus DEM licence; USGS public domain; GEBCO public domain).
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import fcntl
+import hashlib
+import http.client as http_client
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from array import array
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.join(os.path.dirname(HERE), "agent"))
+
+import ghsl_bake  # noqa: E402  (target_grid_for_bbox: the demand grid geometry)
+import mtl_paths  # noqa: E402
+import guard  # noqa: E402
+
+_PATHS = mtl_paths.resolve()
+REPO, STATE = _PATHS["repo"], _PATHS["state"]
+ROOT = os.path.join(STATE, "layer_src")
+DL_DIR = os.path.join(ROOT, "_dl")            # transient downloads (.part while running), emptied after each clip
+TILE_DIR = os.path.join(ROOT, "_tiles")       # GHSL tile zips while a pending city needs them
+INDEX_DIR = os.path.join(ROOT, "_index")      # Geofabrik index (a week)
+OWNER_DIR = os.path.join(ROOT, "_owner")      # files only the owner can fetch (Pelletier)
+CATALOGUE = os.path.join(ROOT, "sources.json")
+SUMMARY_FILE = os.path.join(STATE, "layer_sources_summary.json")
+LOCK_FILE = os.path.join(ROOT, ".lock")
+
+SCHEMA = 1
+UA = "MetrolineLayerSources/1.0 (+https://metroline.app)"
+MB = 1_000_000
+CLIP_MARGIN_KM = 3.0
+POINT_STEP_KM = 1.0                  # coverage test of a Geofabrik polygon: one point per km over bbox + margin
+INDEX_URL = "https://download.geofabrik.de/index-v1.json"
+INDEX_MAX_BYTES = 20 * MB
+INDEX_MAX_AGE_S = 7 * 86400
+SMALL_MAX_BYTES = 64 * 1024          # .md5 files
+TILE_CACHE_MAX_BYTES = 1024 * MB
+RETRY_CODES = (429, 500, 502, 503, 504)
+ERROR_RETRY_S = 6 * 3600             # a source that failed is tried again after this long
+DISK_RECHECK_BYTES = 256 * MB        # during a download, free disk is checked again every this many bytes
+WINDOW_HEADER_BYTES = 64 * 1024      # charged per remote raster opened (headers, IFDs, chunk index)
+CLIP_RESERVE_S = 8 * 60              # an OSM clip is not started with less than this left (it would be cut) ...
+CLIP_S_PER_MB = 2.0                  # ... or than 2 s per MB of extract (measured 0.6 s/MB on Apple silicon, Intel at
+                                     # background priority assumed 3x slower)
+
+JRC = "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL"
+DEM_URL = ("https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_{lat}_00_{lon}_00_DEM/"
+           "Copernicus_DSM_COG_10_{lat}_00_{lon}_00_DEM.tif")
+WBM_URL = ("https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_{lat}_00_{lon}_00_DEM/AUXFILES/"
+           "Copernicus_DSM_COG_10_{lat}_00_{lon}_00_WBM.tif")
+WORLDCOVER_URL = "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_{tile}_Map.tif"
+VS30_URL = "https://apps.usgs.gov/shakemap_geodata/vs30/global_vs30.grd"
+VS30_SHAPE = (16801, 43201)          # rows from 56°S northwards, columns from 180°W eastwards, 30" grid nodes
+VS30_STEP = 1.0 / 120.0
+GEBCO_URL = "https://dap.ceda.ac.uk/bodc/gebco/global/gebco_2026/ice_surface_elevation/geotiff/{name}"
+GDAL_ENV = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR", "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.zip,.grd",
+            "GDAL_HTTP_MAX_RETRY": "5", "GDAL_HTTP_RETRY_DELAY": "15", "GDAL_HTTP_USERAGENT": UA,
+            "GDAL_SKIP": "netCDF", "VSI_CACHE": "TRUE"}
+
+CC_BY = ("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/")
+GHSL_COPYRIGHT = "© European Union, 1995-2026 (GHSL, European Commission JRC), CC BY 4.0; clipped by Metroline"
+COPDEM_ATTRIBUTION = ("produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH "
+                      "2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved")
+COPDEM_LICENCE = ("Copernicus DEM licence: GLO-30 Public is free of charge for any use, commercial included, with the "
+                  "attribution above and the Copernicus no-liability disclaimer")
+COPDEM_LICENCE_URL = ("https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/"
+                      "collections-description/COP-DEM")
+
+# Every source: what it is, its exact licence and the attribution the credits must carry. `version` is the identity
+# of the data fetched: a source already clipped at this version is not fetched again (bump it to refetch).
+SOURCES = {
+    "osm": {
+        "title": "OpenStreetMap, regional extracts by Geofabrik", "group": "osm", "method": "extract",
+        "version": "geofabrik-daily", "urlPattern": "https://download.geofabrik.de/<region path>/<region>-<YYMMDD>.osm.pbf (+ .md5)",
+        "licence": "ODbL-1.0", "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+        "attribution": "© OpenStreetMap contributors",
+        "citation": "OpenStreetMap contributors (https://www.openstreetmap.org/copyright), extracts by Geofabrik GmbH "
+                    "(https://download.geofabrik.de/)",
+        "note": "a layer derived from it is a derivative database under ODbL: keep it in its own file with the ODbL notice",
+    },
+    "ghsl_built_s_2020": {
+        "title": "GHS-BUILT-S R2023A, built-up surface, epoch 2020, 3 arc-seconds (WGS84)", "group": "ghsl",
+        "method": "tile", "version": "R2023A V1-0",
+        "product": ("GHS_BUILT_S_GLOBE_R2023A", "GHS_BUILT_S_E2020_GLOBE_R2023A_4326_3ss"),
+        "urlPattern": JRC + "/GHS_BUILT_S_GLOBE_R2023A/GHS_BUILT_S_E2020_GLOBE_R2023A_4326_3ss/V1-0/tiles/"
+                            "GHS_BUILT_S_E2020_GLOBE_R2023A_4326_3ss_V1_0_<R>_<C>.zip",
+        "licence": CC_BY[0], "licenceUrl": CC_BY[1], "attribution": GHSL_COPYRIGHT,
+        "citation": "Pesaresi, M. (2023). GHS-BUILT-S R2023A - GHS built-up surface grid, derived from Sentinel2 "
+                    "composite and Landsat, multitemporal (1975-2030). European Commission, Joint Research Centre "
+                    "(JRC). https://doi.org/10.2905/9F06F36F-4B11-47EC-ABB0-4F8B7B1D72EA",
+    },
+    "ghsl_built_s_1975": {
+        "title": "GHS-BUILT-S R2023A, built-up surface, epoch 1975, 3 arc-seconds (WGS84)", "group": "ghsl",
+        "method": "tile", "version": "R2023A V1-0",
+        "product": ("GHS_BUILT_S_GLOBE_R2023A", "GHS_BUILT_S_E1975_GLOBE_R2023A_4326_3ss"),
+        "urlPattern": JRC + "/GHS_BUILT_S_GLOBE_R2023A/GHS_BUILT_S_E1975_GLOBE_R2023A_4326_3ss/V1-0/tiles/"
+                            "GHS_BUILT_S_E1975_GLOBE_R2023A_4326_3ss_V1_0_<R>_<C>.zip",
+        "licence": CC_BY[0], "licenceUrl": CC_BY[1], "attribution": GHSL_COPYRIGHT,
+        "citation": "Pesaresi, M. (2023). GHS-BUILT-S R2023A - GHS built-up surface grid, derived from Sentinel2 "
+                    "composite and Landsat, multitemporal (1975-2030). European Commission, Joint Research Centre "
+                    "(JRC). https://doi.org/10.2905/9F06F36F-4B11-47EC-ABB0-4F8B7B1D72EA",
+    },
+    "ghsl_built_h": {
+        "title": "GHS-BUILT-H R2023A, average net building height (ANBH), 2018, 3 arc-seconds (WGS84)", "group": "ghsl",
+        "method": "tile", "version": "R2023A V1-0",
+        "product": ("GHS_BUILT_H_GLOBE_R2023A", "GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_4326_3ss"),
+        "urlPattern": JRC + "/GHS_BUILT_H_GLOBE_R2023A/GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_4326_3ss/V1-0/tiles/"
+                            "GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_4326_3ss_V1_0_<R>_<C>.zip",
+        "licence": CC_BY[0], "licenceUrl": CC_BY[1], "attribution": GHSL_COPYRIGHT,
+        "citation": "Pesaresi, M. (2023). GHS-BUILT-H R2023A - GHS building height, derived from AW3D30, SRTM30, and "
+                    "Sentinel2 composite (2018). European Commission, Joint Research Centre (JRC). "
+                    "https://doi.org/10.2905/85005901-3A49-48DD-9D19-6261354F56FE",
+    },
+    "glo30_dem": {
+        "title": "Copernicus DEM GLO-30 Public (surface model, 1 arc-second)", "group": "glo30", "method": "cog-window",
+        "version": "GLO-30 Public on AWS Open Data", "urlPattern": DEM_URL.replace("{lat}", "<N|S>lat").replace("{lon}", "<E|W>lon"),
+        "licence": COPDEM_LICENCE, "licenceUrl": COPDEM_LICENCE_URL, "attribution": COPDEM_ATTRIBUTION,
+        "citation": "Copernicus Digital Elevation Model GLO-30, accessed from https://registry.opendata.aws/copernicus-dem/",
+    },
+    "glo30_wbm": {
+        "title": "Copernicus DEM GLO-30 water body mask", "group": "glo30", "method": "cog-window",
+        "version": "GLO-30 Public on AWS Open Data", "urlPattern": WBM_URL.replace("{lat}", "<N|S>lat").replace("{lon}", "<E|W>lon"),
+        "licence": COPDEM_LICENCE, "licenceUrl": COPDEM_LICENCE_URL, "attribution": COPDEM_ATTRIBUTION,
+        "citation": "Copernicus Digital Elevation Model GLO-30 (auxiliary WBM layer), accessed from "
+                    "https://registry.opendata.aws/copernicus-dem/",
+    },
+    "worldcover": {
+        "title": "ESA WorldCover 10 m 2021 v200 (land cover map)", "group": "worldcover", "method": "cog-window",
+        "version": "v200 (2021)", "urlPattern": WORLDCOVER_URL.replace("{tile}", "<N|S><lat><E|W><lon>"),
+        "licence": CC_BY[0], "licenceUrl": CC_BY[1],
+        "attribution": "© ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by "
+                       "ESA WorldCover consortium",
+        "citation": "Zanaga, D., Van De Kerchove, R., Daems, D., De Keersmaecker, W., Brockmann, C., Kirches, G., "
+                    "Wevers, J., Cartus, O., Santoro, M., Fritz, S., Lesiv, M., Herold, M., Tsendbazar, N.-E., Xu, P., "
+                    "Ramoino, F., Arino, O. (2022). ESA WorldCover 10 m 2021 v200. https://doi.org/10.5281/zenodo.7254221",
+    },
+    "vs30": {
+        "title": "USGS global Vs30 mosaic (30 arc-seconds, m/s; 600 = water)", "group": "vs30", "method": "hdf5-window",
+        "version": "global_vs30.grd of 2022-09-28 (Heath et al. 2020 mosaic, ver. 1.0)", "urlPattern": VS30_URL,
+        "licence": "Public domain (U.S. Geological Survey); the ver. 1.1 data release is CC0-1.0",
+        "licenceUrl": "https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits",
+        "attribution": "Vs30: U.S. Geological Survey global Vs30 mosaic (Heath et al., 2020)",
+        "citation": "Heath, D. C., Wald, D. J., Worden, C. B., Thompson, E. M., Smoczyk, G. M. (2020). A global hybrid "
+                    "VS30 map with a topographic slope-based default and regional map insets. Earthquake Spectra "
+                    "36(3), 1570-1584. https://doi.org/10.1177/8755293020911137 ; data release: "
+                    "https://doi.org/10.5066/P1NV6UNM",
+        "note": "ver. 1.1 (Nov 2026, adds the China model) is published as COGs on ScienceBase, which answers "
+                "automated clients with a bot challenge: not fetched",
+    },
+    "gebco": {
+        "title": "GEBCO_2026 Grid, ice-surface elevation incl. bathymetry (15 arc-seconds, m)", "group": "gebco",
+        "method": "tiff-window", "version": "GEBCO_2026 (Version 8), files of 2026-04-22",
+        "urlPattern": GEBCO_URL.replace("{name}", "gebco_2026_n<N>_s<S>_w<W>_e<E>_geotiff.tif"),
+        "licence": "GEBCO Grid terms of use: public domain, free of charge, commercial use allowed, credit the "
+                   "source, no implied endorsement, not for navigation (the CEDA archive record lists the Open "
+                   "Government Licence v3.0)",
+        "licenceUrl": "https://www.gebco.net/data-products/gridded-bathymetry/terms-of-use",
+        "attribution": "GEBCO Compilation Group (2026) GEBCO 2026 Grid (doi:10.5285/4f68d5c7-45eb-f999-e063-7086abc036fa)",
+        "citation": "GEBCO Bathymetric Compilation Group 2026 (2026). The GEBCO_2026 Grid - a continuous terrain model "
+                    "for oceans and land at 15 arc-second intervals. NERC EDS British Oceanographic Data Centre NOC. "
+                    "https://doi.org/10.5285/4f68d5c7-45eb-f999-e063-7086abc036fa",
+    },
+    "pelletier": {
+        "title": "Global 1-km gridded thickness of soil, regolith and sedimentary deposit layers", "group": "pelletier",
+        "method": "owner", "version": "Version 1",
+        "datasetId": "ORNL DAAC ds_id 1304 (short name Global_Soil_Regolith_Sediment_1304, CMR concept "
+                     "C2216864025-ORNL_CLOUD, 6 GeoTIFFs, 985 MB)",
+        "urlPattern": "https://data.ornldaac.earthdata.nasa.gov/protected/global_soil/Global_Soil_Regolith_Sediment/data/<file>.tif",
+        "licence": "NASA EOSDIS data use policy: openly shared, without restriction (cite the dataset)",
+        "licenceUrl": "https://www.earthdata.nasa.gov/engage/open-data-services-software-policies/data-use-guidance",
+        "attribution": "Soil/sediment thickness: Pelletier et al. (2016), ORNL DAAC",
+        "citation": "Pelletier, J. D., Broxton, P. D., Hazenberg, P., Zeng, X., Troch, P. A., Niu, G., Williams, Z. C., "
+                    "Brunke, M. A., Gochis, D. (2016). Global 1-km Gridded Thickness of Soil, Regolith, and "
+                    "Sedimentary Deposit Layers (Version 1). ORNL DAAC. https://doi.org/10.3334/ORNLDAAC/1304",
+        "note": "download needs a NASA Earthdata login: never fetched by this job; the owner may place the GeoTIFFs "
+                "in <state>/layer_src/_owner/pelletier/",
+    },
+}
+GROUPS = ("vs30", "gebco", "glo30", "worldcover", "pelletier", "ghsl", "osm")   # cheapest first
+FILE_PREFIX = {"glo30_dem": "glo30_dem", "glo30_wbm": "glo30_wbm", "worldcover": "worldcover", "vs30": "vs30",
+               "gebco": "gebco", "pelletier": "pelletier", "ghsl_built_s_2020": "ghsl_built_s_2020",
+               "ghsl_built_s_1975": "ghsl_built_s_1975", "ghsl_built_h": "ghsl_built_h"}
+
+
+class Deferred(Exception):
+    """Not now (budget, deadline, disk, cap, missing library): the next run tries again. Not an error."""
+
+
+class SourceError(Exception):
+    """The source answered with something wrong (checksum, size, format): recorded, retried after ERROR_RETRY_S."""
+
+
+# ---------------------------------------------------------------------------------------------- small helpers
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(text):
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def write_json_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def file_digests(path, algos=("sha256",)):
+    hs = {a: hashlib.new(a) for a in algos}
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            for h in hs.values():
+                h.update(chunk)
+    return {a: h.hexdigest() for a, h in hs.items()}
+
+
+def file_entry(path, **extra):
+    entry = {"name": os.path.basename(path), "bytes": os.path.getsize(path), "sha256": file_digests(path)["sha256"]}
+    entry.update(extra)
+    return entry
+
+
+def safe_name(text):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", text).strip("_")
+
+
+def remove_quietly(*paths):
+    for p in paths:
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------- geometry
+def expand_bbox(bbox, km):
+    """[s, w, n, e] grown by `km` on every side (degrees of latitude 111.32 km; longitude scaled at the mid latitude)."""
+    s, w, n, e = (float(x) for x in bbox)
+    dlat = km / 111.32
+    dlon = km / (111.32 * max(0.05, math.cos(math.radians((s + n) / 2))))
+    return [round(max(-90.0, s - dlat), 6), round(max(-180.0, w - dlon), 6),
+            round(min(90.0, n + dlat), 6), round(min(180.0, e + dlon), 6)]
+
+
+def bbox_points(bbox, step_km=POINT_STEP_KM):
+    """(lon, lat) points on a regular grid over the box, edges included, about one every `step_km`."""
+    s, w, n, e = bbox
+    km_lat = (n - s) * 111.32
+    km_lon = (e - w) * 111.32 * max(0.05, math.cos(math.radians((s + n) / 2)))
+    ny = max(2, int(math.ceil(km_lat / step_km)) + 1)
+    nx = max(2, int(math.ceil(km_lon / step_km)) + 1)
+    return [(w + (e - w) * i / (nx - 1), s + (n - s) * j / (ny - 1)) for i in range(nx) for j in range(ny)]
+
+
+def ring_contains(ring, x, y):
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def geometry_contains(geom, x, y):
+    """GeoJSON Polygon / MultiPolygon (outer ring + holes) contains the point (lon x, lat y)."""
+    if not isinstance(geom, dict):
+        return False
+    if geom.get("type") == "Polygon":
+        polys = [geom.get("coordinates") or []]
+    elif geom.get("type") == "MultiPolygon":
+        polys = geom.get("coordinates") or []
+    else:
+        return False
+    for poly in polys:
+        if poly and ring_contains(poly[0], x, y) and not any(ring_contains(h, x, y) for h in poly[1:]):
+            return True
+    return False
+
+
+def plan_cover(candidates, points, sizes, cap_bytes):
+    """Cheapest set of extracts covering every point. `candidates`: [{'id', 'geometry', ...}], `sizes`: id -> bytes
+    (None = unknown, never chosen). Either the smallest single extract that covers everything, or a greedy cover by
+    bytes per newly covered point, whichever downloads less; no file above `cap_bytes`.
+    Returns {'ids': [...], 'bytes': total} or {'ids': None, 'reason': ...}."""
+    cover = {}
+    for c in candidates:
+        idx = frozenset(i for i, (x, y) in enumerate(points) if geometry_contains(c.get("geometry"), x, y))
+        if idx:
+            cover[c["id"]] = idx
+    everything = frozenset(range(len(points)))
+    usable = {cid: idx for cid, idx in cover.items() if isinstance(sizes.get(cid), int) and 0 < sizes[cid] <= cap_bytes}
+    if not cover or frozenset().union(*cover.values()) != everything:
+        return {"ids": None, "reason": "no Geofabrik extract (or set of extracts) covers the box"}
+    if not usable or frozenset().union(*usable.values()) != everything:
+        need = min((sizes.get(cid) or 0 for cid, idx in cover.items() if idx == everything), default=0)
+        return {"ids": None, "reason": f"covering the box needs a file above the {cap_bytes // MB} MB cap"
+                                      + (f" (smallest single extract {need // MB} MB)" if need else "")}
+    best_single = min((cid for cid, idx in usable.items() if idx == everything), key=lambda c: (sizes[c], c), default=None)
+    remaining, greedy = set(everything), []
+    while remaining:
+        cid = max((c for c in usable if c not in greedy and usable[c] & remaining),
+                  key=lambda c: (len(usable[c] & remaining) / sizes[c], -sizes[c], c))
+        greedy.append(cid)
+        remaining -= usable[cid]
+    greedy_bytes = sum(sizes[c] for c in greedy)
+    # a greedy pick made redundant by later picks is dropped (largest first)
+    for cid in sorted(greedy, key=lambda c: -sizes[c]):
+        rest = [c for c in greedy if c != cid]
+        if rest and frozenset().union(*(usable[c] for c in rest)) == everything:
+            greedy = rest
+    greedy_bytes = sum(sizes[c] for c in greedy)
+    if best_single is not None and sizes[best_single] <= greedy_bytes:
+        return {"ids": [best_single], "bytes": sizes[best_single]}
+    return {"ids": sorted(greedy), "bytes": greedy_bytes}
+
+
+# ---------------------------------------------------------------------------------------------- tile names
+def _ns(lat):
+    return f"N{lat:02d}" if lat >= 0 else f"S{-lat:02d}"
+
+
+def _ew(lon):
+    return f"E{lon:03d}" if lon >= 0 else f"W{-lon:03d}"
+
+
+def glo30_tiles(bbox):
+    """1°×1° Copernicus DEM tiles named by their south-west corner: [(name, dem url, wbm url)]."""
+    s, w, n, e = bbox
+    out = []
+    for lat in range(int(math.floor(s)), int(math.floor(n)) + 1):
+        for lon in range(int(math.floor(w)), int(math.floor(e)) + 1):
+            la, lo = _ns(lat), _ew(lon)
+            out.append((f"{la}{lo}", DEM_URL.format(lat=la, lon=lo), WBM_URL.format(lat=la, lon=lo)))
+    return out
+
+
+def worldcover_tiles(bbox):
+    """3°×3° WorldCover tiles named by their south-west corner (N45E006 covers 6-9°E, 45-48°N): [(name, url)]."""
+    s, w, n, e = bbox
+    out = []
+    lat = 3 * math.floor(s / 3)
+    while lat <= n:
+        lon = 3 * math.floor(w / 3)
+        while lon <= e:
+            name = f"{'N' if lat >= 0 else 'S'}{abs(lat):02d}{'E' if lon >= 0 else 'W'}{abs(lon):03d}"
+            out.append((name, WORLDCOVER_URL.format(tile=name)))
+            lon += 3
+        lat += 3
+    return out
+
+
+def gebco_tiles(bbox):
+    """The 90°×90° GEBCO_2026 GeoTIFF tiles the box touches: [(name, url)]."""
+    s, w, n, e = bbox
+    out = []
+    for south, north in ((-90, 0), (0, 90)):
+        if not (s < north and n > south):
+            continue
+        for west in (-180, -90, 0, 90):
+            east = west + 90
+            if w < east and e > west:
+                name = f"gebco_2026_n{north:.1f}_s{south:.1f}_w{west:.1f}_e{east:.1f}_geotiff.tif"
+                out.append((f"n{north}_s{south}_w{west}_e{east}".replace("-", "m"), GEBCO_URL.format(name=name)))
+    return out
+
+
+def vs30_window(bbox):
+    """Window of the Vs30 grid (rows south→north) covering the box, and the north-up geotransform of the clip:
+    ((col, row, width, height), (west, north, step))."""
+    s, w, n, e = bbox
+    rows, cols = VS30_SHAPE
+    c0 = max(0, int(math.floor((w + 180.0) / VS30_STEP)))
+    c1 = min(cols, int(math.ceil((e + 180.0) / VS30_STEP)) + 1)
+    r0 = max(0, int(math.floor((s + 56.0) / VS30_STEP)))
+    r1 = min(rows, int(math.ceil((n + 56.0) / VS30_STEP)) + 1)
+    if c1 <= c0 or r1 <= r0:
+        return None, None
+    west = -180.0 + c0 * VS30_STEP - VS30_STEP / 2
+    north = -56.0 + (r1 - 1) * VS30_STEP + VS30_STEP / 2
+    return (c0, r0, c1 - c0, r1 - r0), (west, north, VS30_STEP)
+
+
+def ghsl_tile_url(source_id, tid):
+    folder, name = SOURCES[source_id]["product"]
+    return f"{JRC}/{folder}/{name}/V1-0/tiles/{name}_V1_0_{tid}.zip"
+
+
+def load_ghsl_tiles():
+    return read_json(os.path.join(HERE, "ghsl_tiles_4326.json"), {"tiles": {}})["tiles"]
+
+
+def ghsl_tiles_for_bbox(tiles, bbox):
+    """The grid fleet's rule (ghsl_fleet.tiles_for_bbox): tiles are [west, south, east, north]."""
+    s, w, n, e = bbox
+    return sorted(tid for tid, (tw, ts, te, tn) in tiles.items() if w < te and e > tw and s < tn and n > ts)
+
+
+# ---------------------------------------------------------------------------------------------- run limits
+class Limits:
+    """Network budget (bytes), deadline, single-download cap and the disk gate of one run. `free_bytes`, `clock` and
+    `sleep` are injectable for tests."""
+
+    def __init__(self, budget_bytes, deadline, cap_bytes, th, free_bytes=None, clock=time.time, sleep=time.sleep,
+                 disk_path=None):
+        self.budget = int(budget_bytes)
+        self.used = 0
+        self.deadline = deadline
+        self.cap = int(cap_bytes)
+        self.th = th
+        path = disk_path or ROOT
+        self.free_bytes = free_bytes or (lambda: shutil.disk_usage(guard.existing_ancestor(path)).free)
+        self.clock = clock
+        self.sleep = sleep
+
+    def left(self):
+        return self.budget - self.used
+
+    def time_left(self):
+        return self.deadline - self.clock()
+
+    def charge(self, n):
+        self.used += int(n)
+
+    def check_time(self, what):
+        if self.time_left() <= 0:
+            raise Deferred(f"{what}: deadline reached (resumes next run)")
+
+    def disk_gate(self, size):
+        """(ok, reason): free disk must stay above the guard's start threshold plus twice `size`."""
+        need = self.th["disk_start_gb"] * 1e9 + 2 * max(0, int(size))
+        try:
+            free = self.free_bytes()
+        except Exception:  # noqa: BLE001 — fail closed, like the guard
+            return False, "free disk not measurable"
+        if free < need:
+            return False, (f"free disk {free / 1e9:.1f} GB < {need / 1e9:.1f} GB (guard start "
+                           f"{self.th['disk_start_gb']:g} GB + 2 × {size / MB:.0f} MB)")
+        return True, ""
+
+    def disk_still_ok(self, remaining):
+        """During a download: free disk must stay above the sentinel's stop threshold plus what is still to come."""
+        try:
+            return self.free_bytes() >= self.th["disk_stop_gb"] * 1e9 + max(0, int(remaining))
+        except Exception:  # noqa: BLE001
+            return True    # a running download is never stopped on a measurement alone (the sentinel watches too)
+
+
+# ---------------------------------------------------------------------------------------------- HTTP
+def _ssl_context():
+    try:
+        import certifi  # in the deployed environment (pinned with rasterio)
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # noqa: BLE001
+        return ssl.create_default_context()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+class Http:
+    """urllib with the project's User-Agent, back-off on 429/5xx and the run's network budget. `opener` and `sleep`
+    are injectable for tests (an HTTP server on 127.0.0.1)."""
+
+    def __init__(self, limits, opener=None, nofollow=None):
+        ctx = _ssl_context()
+        self.limits = limits
+        self.opener = opener or urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+        self.nofollow = nofollow or urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
+        self.requests = 0
+
+    def open(self, url, headers=None, method="GET", timeout=120, follow=True):
+        req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})}, method=method)
+        self.requests += 1
+        return (self.opener if follow else self.nofollow).open(req, timeout=timeout)
+
+    def retrying(self, what, fn, attempts=5):
+        """fn() with back-off on 429/5xx and network errors (Retry-After honoured, never past the deadline)."""
+        for attempt in range(attempts):
+            try:
+                return fn()
+            except urllib.error.HTTPError as ex:
+                if ex.code not in RETRY_CODES or attempt == attempts - 1:
+                    raise
+                wait = _retry_after(ex.headers) or min(300, 15 * 2 ** attempt)
+                why = f"HTTP {ex.code}"
+            except (urllib.error.URLError, http_client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as ex:
+                if attempt == attempts - 1:
+                    raise
+                wait, why = min(300, 15 * 2 ** attempt), str(getattr(ex, "reason", ex))[:80]
+            if self.limits.time_left() < wait + 30:
+                raise Deferred(f"{what}: {why}, no time left to retry")
+            print(f"  {what}: {why}, retry in {wait:.0f} s", flush=True)
+            self.limits.sleep(wait)
+        raise Deferred(f"{what}: gave up")   # not reached
+
+    def head(self, url, follow=True):
+        """{'status', 'length', 'lastModified', 'etag', 'location', 'url'} (4xx answers are returned, not raised)."""
+        def go():
+            try:
+                with self.open(url, method="HEAD", timeout=60, follow=follow) as r:
+                    return _head_info(r.status, r.headers, r.geturl())
+            except urllib.error.HTTPError as ex:
+                if ex.code in RETRY_CODES:
+                    raise
+                return _head_info(ex.code, ex.headers, url)
+        return self.retrying("HEAD " + url.rsplit("/", 1)[-1][:60], go)
+
+    def get_small(self, url, max_bytes):
+        """The body of a small file (index, .md5), charged to the budget; larger than `max_bytes` = SourceError."""
+        if self.limits.left() < min(max_bytes, 1 * MB):
+            raise Deferred("network budget of this run spent")
+
+        def go():
+            with self.open(url, timeout=120) as r:
+                data = r.read(max_bytes + 1)
+            return data
+        data = self.retrying("GET " + url.rsplit("/", 1)[-1][:60], go)
+        self.limits.charge(len(data))
+        if len(data) > max_bytes:
+            raise SourceError(f"{url}: larger than {max_bytes} bytes")
+        return data
+
+
+def _retry_after(headers):
+    try:
+        v = int(str(headers.get("Retry-After", "")).strip())
+        return min(600, max(1, v))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _head_info(status, headers, url):
+    length = headers.get("Content-Length") if headers else None
+    return {"status": status, "length": int(length) if length and str(length).isdigit() else None,
+            "lastModified": headers.get("Last-Modified") if headers else None,
+            "etag": headers.get("ETag") if headers else None,
+            "location": headers.get("Location") if headers else None, "url": url}
+
+
+def download(http, url, dest, size, md5=None, validate=None):
+    """Resumable download of `url` (announced `size` bytes) into `dest`: streamed to dest + '.part' (resumed with
+    Range/If-Range), checked against `size`, `md5` (when given) and `validate(path)` (e.g. a zip test), then renamed.
+    Returns {'url', 'bytes', 'sha256', 'md5', 'downloadedNow'}. Raises Deferred (cap, budget, disk, deadline: the part
+    stays) or SourceError (wrong data: the part is removed)."""
+    lim = http.limits
+    part, meta = dest + ".part", dest + ".part.json"
+    if not isinstance(size, int) or size <= 0:
+        raise SourceError(f"{url}: size unknown")
+    if os.path.exists(dest) and os.path.getsize(dest) == size:       # finished by an earlier run: check it again
+        digests = file_digests(dest, ("sha256", "md5"))
+        try:
+            if md5 and digests["md5"] != md5.lower():
+                raise SourceError(f"{url}: md5 {digests['md5']} differs from the published {md5}")
+            if validate is not None:
+                validate(dest)
+        except Exception as ex:  # noqa: BLE001
+            remove_quietly(dest)
+            raise SourceError(f"{url}: {ex}")
+        return {"url": url, "bytes": size, "sha256": digests["sha256"], "md5": digests["md5"],
+                "md5Verified": bool(md5), "downloadedNow": 0}
+    if size > lim.cap:
+        raise Deferred(f"{os.path.basename(dest)}: {size / MB:.0f} MB above the {lim.cap / MB:.0f} MB cap of a single download")
+    pm = read_json(meta, {})
+    have = os.path.getsize(part) if os.path.exists(part) else 0
+    if have and (pm.get("url") != url or pm.get("size") != size or have > size):
+        remove_quietly(part)
+        have = 0
+    if size - have > lim.left():
+        raise Deferred(f"{os.path.basename(dest)}: {(size - have) / MB:.0f} MB to go, {max(0, lim.left()) / MB:.0f} MB "
+                       "of network budget left in this run")
+    ok, why = lim.disk_gate(size)
+    if not ok:
+        raise Deferred(f"{os.path.basename(dest)}: {why}")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    write_json_atomic(meta, {"url": url, "size": size, "etag": pm.get("etag") if pm.get("url") == url else None,
+                             "started": pm.get("started") or now_iso()})
+    got_now = 0
+
+    def stream():
+        nonlocal have, got_now
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        if have >= size:
+            return
+        headers = {}
+        etag = read_json(meta, {}).get("etag")
+        if have:
+            headers["Range"] = f"bytes={have}-"
+            if etag:
+                headers["If-Range"] = etag
+        try:
+            r = http.open(url, headers=headers, timeout=120)
+        except urllib.error.HTTPError as ex:
+            if ex.code == 416 and have:          # the server refuses the range: the part is not of this file
+                remove_quietly(part)
+                raise ConnectionError("range not satisfiable: starting over")
+            raise
+        with r:
+            if have and r.status != 206:         # the file changed or ranges are not served: start over
+                have = 0
+            elif have:
+                m = re.match(r"bytes (\d+)-", r.headers.get("Content-Range", ""))
+                if not m or int(m.group(1)) != have:
+                    have = 0
+                    raise SourceError(f"{url}: unexpected Content-Range {r.headers.get('Content-Range')!r}")
+            if r.headers.get("ETag"):
+                d = read_json(meta, {})
+                d["etag"] = r.headers.get("ETag")
+                write_json_atomic(meta, d)
+            next_check = DISK_RECHECK_BYTES
+            with open(part, "ab" if have else "wb") as f:
+                written = have
+                while True:
+                    if lim.time_left() <= 0:
+                        raise Deferred(f"{os.path.basename(dest)}: deadline after {written / MB:.0f} of {size / MB:.0f} MB "
+                                       "(resumes next run)")
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    written += len(chunk)
+                    got_now += len(chunk)
+                    lim.charge(len(chunk))
+                    if lim.left() < 0:
+                        raise Deferred(f"{os.path.basename(dest)}: network budget of this run spent after "
+                                       f"{written / MB:.0f} of {size / MB:.0f} MB (resumes next run)")
+                    if written > size:
+                        raise SourceError(f"{url}: more than the {size} bytes announced")
+                    if written - have >= next_check:
+                        next_check += DISK_RECHECK_BYTES
+                        if not lim.disk_still_ok(size - written):
+                            raise Deferred(f"{os.path.basename(dest)}: free disk getting low, stopped at "
+                                           f"{written / MB:.0f} MB (resumes next run)")
+            if written < size:                    # the server closed early: resume now (with back-off)
+                raise ConnectionError(f"connection closed at {written} of {size} bytes")
+
+    try:
+        http.retrying("download " + os.path.basename(dest), stream)
+    except SourceError:
+        remove_quietly(part, meta)
+        raise
+    have = os.path.getsize(part) if os.path.exists(part) else 0
+    if have != size:
+        if have > size:
+            remove_quietly(part, meta)
+            raise SourceError(f"{url}: {have} bytes instead of {size}")
+        raise Deferred(f"{os.path.basename(dest)}: {have} of {size} bytes (resumes next run)")
+    digests = file_digests(part, ("sha256", "md5"))
+    if md5 and digests["md5"] != md5.lower():
+        remove_quietly(part, meta)
+        raise SourceError(f"{url}: md5 {digests['md5']} differs from the published {md5}")
+    if validate is not None:
+        try:
+            validate(part)
+        except Exception as ex:  # noqa: BLE001
+            remove_quietly(part, meta)
+            raise SourceError(f"{url}: {ex}")
+    os.replace(part, dest)
+    remove_quietly(meta)
+    return {"url": url, "bytes": size, "sha256": digests["sha256"], "md5": digests["md5"],
+            "md5Verified": bool(md5), "downloadedNow": got_now}
+
+
+def check_zip(path):
+    """The grid fleet's zip check (ghsl_fleet.download): every member's CRC must match."""
+    with zipfile.ZipFile(path) as z:
+        bad = z.testzip()
+        if bad is not None:
+            raise ValueError(f"corrupt zip member {bad}")
+        if not any(n.lower().endswith(".tif") for n in z.namelist()):
+            raise ValueError("no GeoTIFF in the zip")
+
+
+# ---------------------------------------------------------------------------------------------- manifests
+class Manifest:
+    """<root>/<city>/sources.json: the city, its boxes, and one entry per source."""
+
+    def __init__(self, city, root=None, margin_km=CLIP_MARGIN_KM):
+        self.city = city
+        self.dir = os.path.join(root or ROOT, city["id"])
+        self.path = os.path.join(self.dir, "sources.json")
+        doc = read_json(self.path, None)
+        if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("sources"), dict):
+            doc = {"schema": SCHEMA, "sources": {}}
+        clip = expand_bbox(city["bbox"], margin_km)
+        doc.update({"cityId": city["id"], "name": city.get("name"), "bbox": list(city["bbox"]), "clipBbox": clip,
+                    "marginKm": margin_km, "grid": grid_geometry(city["bbox"])})
+        self.doc = doc
+
+    @property
+    def clip(self):
+        return self.doc["clipBbox"]
+
+    def entry(self, sid):
+        return self.doc["sources"].get(sid, {})
+
+    def set(self, sid, entry):
+        base = {k: SOURCES[sid][k] for k in ("title", "method", "licence", "licenceUrl", "attribution", "citation")}
+        base.update(entry)
+        self.doc["sources"][sid] = base
+
+    def save(self):
+        self.doc["updated"] = now_iso()
+        write_json_atomic(self.path, self.doc)
+
+    def files_intact(self, sid, deep=False):
+        """Every file of a finished entry exists with its recorded size (and sha256 when `deep`)."""
+        e = self.entry(sid)
+        for f in e.get("files", []):
+            p = os.path.join(self.dir, f["name"])
+            if not os.path.isfile(p) or os.path.getsize(p) != f.get("bytes"):
+                return False
+            if deep and file_digests(p)["sha256"] != f.get("sha256"):
+                return False
+        return True
+
+
+def grid_geometry(bbox):
+    """The geometry of the city's demand grid (100 m cells, as the grid fleet bakes it): the later bake resamples
+    every clip onto it."""
+    return ghsl_bake.target_grid_for_bbox(list(bbox), 100.0 / ghsl_bake.METERS_PER_DEG_LAT)
+
+
+def needs_run(entry, version, refresh_days, now, intact):
+    """(True, why) when the source must be fetched for this city now."""
+    st = entry.get("status")
+    if st in ("done", "absent"):
+        if entry.get("sourceVersion") != version:
+            return True, "new source version"
+        if not intact:
+            return True, "clipped file missing or changed"
+        fetched = parse_iso(entry.get("fetched", "")) or 0
+        if refresh_days and now - fetched > refresh_days * 86400:
+            return True, f"older than {refresh_days} days"
+        return False, "up to date"
+    if st == "error":
+        last = parse_iso(entry.get("lastAttempt", "")) or 0
+        if now - last < ERROR_RETRY_S:
+            return False, "failed recently: retried later"
+    return True, st or "never fetched"
+
+
+# ---------------------------------------------------------------------------------------------- raster clips
+def raster_libs():
+    try:
+        import numpy  # noqa: F401
+        import rasterio  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _out_profile(dtype, width, height, crs, transform, nodata):
+    float_type = str(dtype).startswith("float")
+    p = {"driver": "GTiff", "width": width, "height": height, "count": 1, "dtype": dtype, "crs": crs,
+         "transform": transform, "nodata": nodata, "compress": "deflate", "zlevel": 6,
+         "predictor": 3 if float_type else 2}
+    if width >= 256 and height >= 256:
+        p.update(tiled=True, blockxsize=256, blockysize=256)
+    return p
+
+
+def _write_tif(path, data, profile, tags=None):
+    import rasterio
+    tmp = path + ".tmp.tif"
+    with rasterio.open(tmp, "w", **profile) as dst:
+        dst.write(data, 1)
+        if tags:
+            dst.update_tags(**tags)
+    os.replace(tmp, path)
+
+
+def clip_raster(src_path, bbox, out_path, charge=None, tags=None):
+    """Window of band 1 of `src_path` (local, /vsizip/ or /vsicurl/) covering `bbox` ([s, w, n, e], EPSG:4326),
+    written as a deflate GeoTIFF in the source's own grid (no resampling). `charge(bytes)` is called with an upper
+    bound of the bytes the read will fetch (whole internal blocks, uncompressed) before reading; it may raise
+    Deferred. Returns {'window', 'shape', 'netBytesMax'} or None when the raster does not cover the box."""
+    import rasterio
+    from rasterio.warp import transform_bounds
+    from rasterio.windows import Window, from_bounds
+    s, w, n, e = bbox
+    with rasterio.open(src_path) as src:
+        l, b, r, t = (w, s, e, n)
+        if src.crs and src.crs.to_epsg() != 4326:
+            l, b, r, t = transform_bounds("EPSG:4326", src.crs, w, s, e, n, densify_pts=21)
+        win = from_bounds(l, b, r, t, transform=src.transform)
+        c0, r0 = max(0, int(math.floor(win.col_off))), max(0, int(math.floor(win.row_off)))
+        c1 = min(src.width, int(math.ceil(win.col_off + win.width)))
+        r1 = min(src.height, int(math.ceil(win.row_off + win.height)))
+        if c1 <= c0 or r1 <= r0:
+            return None
+        bh, bw = src.block_shapes[0]
+        blocks = (((r1 - 1) // bh) - (r0 // bh) + 1) * (((c1 - 1) // bw) - (c0 // bw) + 1)
+        est = blocks * bh * bw * _itemsize(src.dtypes[0])
+        if charge is not None:
+            charge(est)
+        window = Window(c0, r0, c1 - c0, r1 - r0)
+        data = src.read(1, window=window)
+        profile = _out_profile(src.dtypes[0], c1 - c0, r1 - r0, src.crs, src.window_transform(window), src.nodata)
+    _write_tif(out_path, data, profile, tags)
+    return {"window": [c0, r0, c1 - c0, r1 - r0], "shape": [r1 - r0, c1 - c0], "netBytesMax": est}
+
+
+def _itemsize(dtype):
+    import numpy as np
+    return np.dtype(dtype).itemsize
+
+
+def clip_vs30(bbox, out_path, url=VS30_URL, charge=None):
+    """Window of the USGS Vs30 grid. The file is a GMT netCDF-4 (HDF5, 129×129 chunks, no geotransform GDAL can read
+    remotely): rows go from 56°S northwards on 30" nodes, so the window is computed here and flipped north-up."""
+    import rasterio
+    from rasterio.transform import from_origin
+    from rasterio.windows import Window
+    win, geo = vs30_window(bbox)
+    if win is None:
+        return None
+    c0, r0, width, height = win
+    import warnings
+    path = url if url.startswith("/") or url.startswith("HDF5:") else f'HDF5:"/vsicurl/{url}"://z'
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")          # NotGeoreferencedWarning: the grid is georeferenced here
+        src = rasterio.open(path)
+    with src:
+        if (src.height, src.width) != VS30_SHAPE:
+            raise SourceError(f"Vs30 grid is {src.height}×{src.width}, expected {VS30_SHAPE[0]}×{VS30_SHAPE[1]}")
+        bh, bw = src.block_shapes[0]
+        blocks = (((r0 + height - 1) // bh) - (r0 // bh) + 1) * (((c0 + width - 1) // bw) - (c0 // bw) + 1)
+        est = blocks * bh * bw * 4
+        if charge is not None:
+            charge(est)
+        data = src.read(1, window=Window(c0, r0, width, height))[::-1].copy()
+    west, north, step = geo
+    profile = _out_profile("float32", width, height, "EPSG:4326", from_origin(west, north, step, step), float("nan"))
+    _write_tif(out_path, data.astype("float32"), profile, {"units": "m/s", "water_value": "600"})
+    return {"window": [c0, r0, width, height], "shape": [height, width], "netBytesMax": est}
+
+
+# ---------------------------------------------------------------------------------------------- OSM reduction
+NODE_KEYS = ("public_transport", "railway", "historic", "heritage")
+NODE_VALUES = {"highway": {"bus_stop"}, "amenity": {"bus_station", "ferry_terminal"},
+               "place": {"city", "town", "suburb", "quarter"}, "aeroway": {"aerodrome"}}
+WAY_KEYS = ("highway", "railway", "public_transport", "waterway", "water", "landuse", "historic", "heritage",
+            "military", "aeroway", "area:highway")
+WAY_VALUES = {"natural": {"water", "wetland", "coastline", "bay", "strait", "beach"},
+              "leisure": {"park", "garden", "nature_reserve", "golf_course", "stadium"},
+              "amenity": {"grave_yard", "parking"}, "man_made": {"bridge", "tunnel", "pier", "dyke", "embankment",
+                                                                  "breakwater", "pipeline"},
+              "tunnel": {"culvert"}, "bridge": {"yes", "viaduct", "aqueduct"}}
+AREA_REL_KEYS = ("landuse", "water", "historic", "heritage", "military", "aeroway")
+AREA_REL_VALUES = {"natural": {"water", "wetland", "bay", "strait", "beach"},
+                   "leisure": {"park", "garden", "nature_reserve", "golf_course"}, "amenity": {"grave_yard"},
+                   "waterway": {"riverbank", "dock", "canal"}, "man_made": {"bridge", "pier"}}
+RAIL_ROUTES = {"subway", "light_rail", "tram", "train", "railway", "monorail", "funicular"}
+
+
+def _tagged(tags, keys, values):
+    for k in keys:
+        if k in tags:
+            return True
+    for k, vs in values.items():
+        v = tags.get(k)
+        if v is not None and v in vs:
+            return True
+    return False
+
+
+def want_node(tags):
+    """Tagged nodes kept inside the box: stations, stops and entrances, historic/heritage points, place centres."""
+    return _tagged(tags, NODE_KEYS, NODE_VALUES)
+
+
+def want_way(tags):
+    """Ways kept where they touch the box. Buildings are dropped unless they carry one of the kept keys."""
+    return _tagged(tags, WAY_KEYS, WAY_VALUES)
+
+
+def relation_kind(tags):
+    """'area' for multipolygons of kept areas (completed with all their member ways), 'keep' for rail route relations
+    and stop areas (kept with their members inside the box only), None otherwise."""
+    t = tags.get("type")
+    if t == "multipolygon" and _tagged(tags, AREA_REL_KEYS, AREA_REL_VALUES):
+        return "area"
+    if t in ("route", "route_master") and tags.get("route" if t == "route" else "route_master") in RAIL_ROUTES:
+        return "keep"
+    if tags.get("public_transport") == "stop_area" or t == "public_transport":
+        return "keep"
+    if t == "bridge" or t == "tunnel":
+        return "keep"
+    return None
+
+
+def _sorted_unique(a):
+    import numpy as np
+    return np.unique(np.frombuffer(a, dtype=np.int64)) if len(a) else np.zeros(0, dtype=np.int64)
+
+
+def _contains_any(sorted_np, refs_np):
+    import numpy as np
+    if not len(sorted_np) or not len(refs_np):
+        return False
+    idx = np.searchsorted(sorted_np, refs_np)
+    idx[idx >= len(sorted_np)] = 0
+    return bool(np.any(sorted_np[idx] == refs_np))
+
+
+def _as_array(np_arr):
+    out = array("q")
+    out.frombytes(np_arr.astype("<i8").tobytes())
+    return out
+
+
+def _in_sorted(arr, x):
+    i = bisect.bisect_left(arr, x)
+    return i < len(arr) and arr[i] == x
+
+
+def clip_osm(raw, targets, deadline=None):
+    """Clip one OSM extract (PBF sorted by type then id, as Geofabrik publishes them) to several boxes in five
+    streaming passes, without node-location indexes: memory is a few sorted int64 arrays per box (no dense id
+    bitmaps, which would need ~1.7 GB for the node id space). `targets`: [{'id', 'bbox' [s, w, n, e], 'out'}].
+    Kept: tagged nodes inside the box (want_node); ways with kept tags touching the box (want_way) with ALL their
+    nodes; multipolygons of kept areas touching the box, completed with all member ways and nodes; rail route
+    relations, stop areas, bridges and tunnels touching the box, with their members inside the box only.
+    Returns {target id: counts}."""
+    import numpy as np
+    import osmium
+
+    def tick():
+        if deadline is not None and time.time() > deadline:
+            raise Deferred("deadline during the OSM clip (the raw extract stays for the next run)")
+
+    boxes = [tuple(float(v) for v in t["bbox"]) for t in targets]
+    T = range(len(targets))
+    inbox = [array("q") for _ in T]
+    tagged = [array("q") for _ in T]
+    last, k = -1, 0
+    # pass 1 — nodes: ids inside each box, kept tagged nodes
+    for nd in osmium.FileProcessor(raw, osmium.osm.NODE):
+        if nd.id <= last:
+            raise SourceError("the extract is not sorted by id: cannot be clipped in streaming passes")
+        last = nd.id
+        k += 1
+        if not k & 0xFFFFF:
+            tick()
+        loc = nd.location
+        if not loc.valid():
+            continue
+        lat, lon = loc.lat, loc.lon
+        for i in T:
+            s, w, n, e = boxes[i]
+            if s <= lat <= n and w <= lon <= e:
+                inbox[i].append(nd.id)
+                if len(nd.tags) and want_node(nd.tags):
+                    tagged[i].append(nd.id)
+    inbox_np = [np.frombuffer(a, dtype=np.int64) for a in inbox]     # already sorted (checked above)
+    inbox_arr = inbox
+    # pass 2 — relations: candidates and their members
+    rels = []                      # (id, kind, way members, node members)
+    for rel in osmium.FileProcessor(raw, osmium.osm.RELATION):
+        if not len(rel.tags):
+            continue
+        kind = relation_kind(rel.tags)
+        if kind is None:
+            continue
+        ways = array("q", (m.ref for m in rel.members if m.type == "w"))
+        nodes = array("q", (m.ref for m in rel.members if m.type == "n"))
+        rels.append((rel.id, kind, ways, nodes))
+    tick()
+    member_ways = _as_array(_sorted_unique(array("q", (w for _, kind, ws, _ in rels if kind == "area" for w in ws))))
+    # pass 3 — ways: kept-tag ways touching a box (with all their nodes), area members touching a box
+    keep_ways = [array("q") for _ in T]
+    needed = [array("q") for _ in T]
+    touching_members = [array("q") for _ in T]
+    k = 0
+    for way in osmium.FileProcessor(raw, osmium.osm.WAY):
+        k += 1
+        if not k & 0x3FFFF:
+            tick()
+        wanted = len(way.tags) and want_way(way.tags)
+        member = _in_sorted(member_ways, way.id)
+        if not wanted and not member:
+            continue
+        refs = array("q", (r.ref for r in way.nodes))
+        refs_np = np.frombuffer(refs, dtype=np.int64)
+        for i in T:
+            if _contains_any(inbox_np[i], refs_np):
+                if wanted:
+                    keep_ways[i].append(way.id)
+                    needed[i].extend(refs)
+                if member:
+                    touching_members[i].append(way.id)
+    # relations per box
+    keep_rels = [array("q") for _ in T]
+    complete = [array("q") for _ in T]
+    for i in T:
+        kw = _as_array(_sorted_unique(keep_ways[i]))
+        tm = _as_array(_sorted_unique(touching_members[i]))
+        for rid, kind, ways, nodes in rels:
+            if kind == "area":
+                if any(_in_sorted(tm, w) for w in ways):
+                    keep_rels[i].append(rid)
+                    complete[i].extend(ways)
+            elif any(_in_sorted(kw, w) for w in ways) or any(_in_sorted(inbox_arr[i], nd) for nd in nodes):
+                keep_rels[i].append(rid)
+    # pass 4 — the member ways of the kept areas, with their nodes
+    complete_sorted = [_as_array(_sorted_unique(c)) for c in complete]
+    if any(len(c) for c in complete_sorted):
+        k = 0
+        for way in osmium.FileProcessor(raw, osmium.osm.WAY):
+            k += 1
+            if not k & 0x3FFFF:
+                tick()
+            for i in T:
+                if _in_sorted(complete_sorted[i], way.id):
+                    keep_ways[i].append(way.id)
+                    needed[i].extend(r.ref for r in way.nodes)
+    # pass 5 — write
+    want = []
+    for i in T:
+        nodes = np.union1d(_sorted_unique(needed[i]), _sorted_unique(tagged[i]))
+        want.append({"n": _as_array(nodes), "w": _as_array(_sorted_unique(keep_ways[i])),
+                     "r": _as_array(_sorted_unique(keep_rels[i]))})
+    cursors = [{"n": 0, "w": 0, "r": 0} for _ in T]
+    counts = [{"n": 0, "w": 0, "r": 0} for _ in T]
+    tmps = [t["out"] + ".tmp.osm.pbf" for t in targets]
+    for p in tmps:
+        remove_quietly(p)
+    writers = [osmium.SimpleWriter(p, overwrite=True) for p in tmps]
+    try:
+        k = 0
+        for obj in osmium.FileProcessor(raw):
+            k += 1
+            if not k & 0xFFFFF:
+                tick()
+            typ, oid = obj.type_str(), obj.id
+            for i in T:
+                arr, cur = want[i][typ], cursors[i]
+                j = cur[typ]
+                n_arr = len(arr)
+                while j < n_arr and arr[j] < oid:
+                    j += 1
+                cur[typ] = j
+                if j < n_arr and arr[j] == oid:
+                    writers[i].add(obj)
+                    counts[i][typ] += 1
+    finally:
+        for wr in writers:
+            wr.close()
+    out = {}
+    for i, t in enumerate(targets):
+        os.replace(tmps[i], t["out"])
+        out[t["id"]] = {"nodes": counts[i]["n"], "ways": counts[i]["w"], "relations": counts[i]["r"]}
+    return out
+
+
+def clip_reserve_s(extract_bytes):
+    """Time an OSM clip of an extract of this size needs at most (with margin)."""
+    return max(CLIP_RESERVE_S, CLIP_S_PER_MB * extract_bytes / MB)
+
+
+def fresh_piece(path, max_age_s=14 * 86400):
+    """A clip of one extract for one city, made recently enough to be merged with the clips of its other extracts."""
+    meta = read_json(path + ".json", None)
+    if not os.path.exists(path) or not isinstance(meta, dict):
+        return False
+    clipped = parse_iso(meta.get("clipped", "")) or 0
+    return time.time() - clipped < max_age_s
+
+
+def merge_osm(pieces, out):
+    """One file from several clips (objects present in more than one extract are written once)."""
+    import osmium
+    tmp = out + ".tmp.osm.pbf"
+    remove_quietly(tmp)
+    reader = osmium.MergeInputReader()
+    for p in pieces:
+        reader.add_file(p)
+    writer = osmium.SimpleWriter(tmp, overwrite=True)
+    try:
+        reader.apply(writer, simplify=True)
+    finally:
+        writer.close()
+    os.replace(tmp, out)
+
+
+def osm_libs():
+    try:
+        import numpy  # noqa: F401
+        import osmium  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------------------------------------- Geofabrik
+def geofabrik_index(http, now=None):
+    """Features of the Geofabrik index ({'id', 'parent', 'pbf', 'geometry'}), cached a week in the state folder."""
+    path = os.path.join(INDEX_DIR, "geofabrik-index-v1.json")
+    now = now or time.time()
+    doc = None
+    if os.path.exists(path) and now - os.path.getmtime(path) < INDEX_MAX_AGE_S:
+        doc = read_json(path, None)
+    if not isinstance(doc, dict):
+        data = http.get_small(INDEX_URL, INDEX_MAX_BYTES)
+        doc = json.loads(data)
+        if not isinstance(doc, dict) or not isinstance(doc.get("features"), list):
+            raise SourceError("Geofabrik index: unexpected format")
+        os.makedirs(INDEX_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    return index_features(doc)
+
+
+def index_features(doc):
+    out = []
+    for f in doc.get("features", []):
+        p = f.get("properties") or {}
+        pbf = (p.get("urls") or {}).get("pbf")
+        if p.get("id") and pbf and pbf.startswith("https://download.geofabrik.de/") and f.get("geometry"):
+            out.append({"id": p["id"], "parent": p.get("parent"), "pbf": pbf, "geometry": f["geometry"],
+                        "bbox": geometry_bbox(f["geometry"])})
+    return out
+
+
+def geometry_bbox(geom):
+    """[s, w, n, e] of a GeoJSON Polygon / MultiPolygon (None if empty)."""
+    polys = [geom.get("coordinates") or []] if geom.get("type") == "Polygon" else (geom.get("coordinates") or [])
+    xs, ys = [], []
+    for poly in polys:
+        for x, y in (poly[0] if poly else []):
+            xs.append(x)
+            ys.append(y)
+    return [min(ys), min(xs), max(ys), max(xs)] if xs else None
+
+
+def candidate_extracts(feats, clip, points):
+    """Index features whose polygon contains at least one of the points (bbox pre-filter first)."""
+    s, w, n, e = clip
+    out = []
+    for f in feats:
+        b = f.get("bbox") or geometry_bbox(f["geometry"])
+        if not b or b[0] > n or b[2] < s or b[1] > e or b[3] < w:
+            continue
+        if any(geometry_contains(f["geometry"], x, y) for x, y in points):
+            out.append(f)
+    return out
+
+
+DATED_PBF = re.compile(r"-(\d{2})(\d{2})(\d{2})\.osm\.pbf$")
+
+
+def resolve_extract(http, pbf_url):
+    """The dated file behind <region>-latest.osm.pbf (Geofabrik answers 307 to <region>-YYMMDD.osm.pbf): returns
+    {'url', 'bytes', 'date'}; the dated file does not change, so a download can resume across days."""
+    h = http.head(pbf_url, follow=False)
+    url = pbf_url
+    if h["status"] in (301, 302, 303, 307, 308) and h.get("location"):
+        url = urllib.request.urljoin(pbf_url, h["location"])
+        h = http.head(url, follow=True)
+        url = h.get("url") or url
+    if h["status"] != 200 or not h.get("length"):
+        raise SourceError(f"{pbf_url}: HTTP {h['status']}")
+    m = DATED_PBF.search(url)
+    date = f"20{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+    return {"url": url, "bytes": h["length"], "date": date, "lastModified": h.get("lastModified")}
+
+
+def parse_md5(text, filename):
+    """'<32 hex>  <name>' (the Geofabrik .md5 format)."""
+    m = re.match(r"\s*([0-9a-fA-F]{32})\s+\*?(\S+)", text or "")
+    if not m:
+        raise SourceError("md5 file: unexpected format")
+    if m.group(2) != filename:
+        raise SourceError(f"md5 file names {m.group(2)!r}, expected {filename!r}")
+    return m.group(1).lower()
+
+
+# ---------------------------------------------------------------------------------------------- the run
+class Job:
+    def __init__(self, cities, groups, limits, http, refresh_days, margin_km, plan_only=False):
+        self.cities = cities
+        self.groups = groups
+        self.lim = limits
+        self.http = http
+        self.refresh_days = refresh_days
+        self.margin_km = margin_km
+        self.plan_only = plan_only
+        self.manifests = {c["id"]: Manifest(c, margin_km=margin_km) for c in cities}
+        self.notes = []
+        self.waiting = {}
+        self.plan = {}
+        self.fetched_files = 0
+
+    # bookkeeping ---------------------------------------------------------------------------------------------
+    def due(self, cid, sid):
+        m = self.manifests[cid]
+        version = self.version_of(sid, m)
+        run, why = needs_run(m.entry(sid), version, self.refresh_days if sid == "osm" else 0, time.time(),
+                             m.files_intact(sid))
+        return run
+
+    @staticmethod
+    def version_of(sid, m):
+        if sid == "osm":
+            return m.entry("osm").get("sourceVersion") or SOURCES["osm"]["version"]
+        return SOURCES[sid]["version"]
+
+    def wait(self, cid, sid, reason):
+        self.waiting.setdefault(reason[:160], []).append(f"{cid}/{sid}")
+        if self.plan_only:
+            return
+        m = self.manifests[cid]
+        e = dict(m.entry(sid))
+        if e.get("status") not in ("done", "absent"):
+            e.update({"status": "waiting", "reason": reason, "lastAttempt": now_iso()})
+            m.set(sid, e)
+            m.save()
+
+    def fail(self, cid, sid, ex):
+        m = self.manifests[cid]
+        e = dict(m.entry(sid))
+        e.update({"status": "error", "error": f"{type(ex).__name__}: {ex}"[:400], "lastAttempt": now_iso()})
+        m.set(sid, e)
+        m.save()
+        print(f"  ERROR {cid}/{sid}: {e['error']}", flush=True)
+
+    def done(self, cid, sid, files, inputs, extra=None, status="done"):
+        m = self.manifests[cid]
+        e = {"status": status, "sourceVersion": (extra or {}).pop("sourceVersion", None) or SOURCES[sid]["version"],
+             "fetched": now_iso(), "files": files, "inputs": inputs,
+             "urlPattern": SOURCES[sid]["urlPattern"]}
+        e.update(extra or {})
+        m.set(sid, e)
+        m.save()
+        self.fetched_files += len(files)
+
+    def charge_window(self, what):
+        def charge(est):
+            est += WINDOW_HEADER_BYTES
+            if est > self.lim.left():
+                raise Deferred(f"{what}: window of up to {est / MB:.1f} MB, {max(0, self.lim.left()) / MB:.1f} MB of "
+                               "network budget left")
+            ok, why = self.lim.disk_gate(est)
+            if not ok:
+                raise Deferred(f"{what}: {why}")
+            self.lim.check_time(what)
+            self.lim.charge(est)
+        return charge
+
+    # windows over HTTP ---------------------------------------------------------------------------------------
+    def run_windows(self, sid, tiles_of, file_of, reader):
+        """A window source: per city, every tile the box touches is read by window and written as one clip."""
+        for c in self.cities:
+            cid = c["id"]
+            if not self.due(cid, sid):
+                continue
+            m = self.manifests[cid]
+            if self.plan_only:
+                self.plan.setdefault(cid, {})[sid] = {"tiles": [t[0] for t in tiles_of(m.clip)], "method": SOURCES[sid]["method"]}
+                continue
+            if not raster_libs():
+                self.wait(cid, sid, "numpy/rasterio not installed in this interpreter")
+                continue
+            try:
+                files, inputs, est = [], [], 0
+                for name, url in tiles_of(m.clip):
+                    out = os.path.join(m.dir, file_of(name))
+                    os.makedirs(m.dir, exist_ok=True)
+                    try:
+                        info = reader(url, m.clip, out, self.charge_window(f"{cid}/{sid} {name}"))
+                    except Deferred:
+                        raise
+                    except Exception as ex:  # noqa: BLE001
+                        if _is_not_found(ex):
+                            inputs.append({"url": url, "status": "absent (no tile: open sea or outside coverage)"})
+                            continue
+                        raise
+                    if info is None:
+                        inputs.append({"url": url, "status": "does not cover the box"})
+                        continue
+                    est += info["netBytesMax"]
+                    inputs.append({"url": url, "window": info["window"], "netBytesMax": info["netBytesMax"]})
+                    files.append(file_entry(out, tile=name, shape=info["shape"]))
+                self.done(cid, sid, files, inputs, {"netBytesMax": est}, status="done" if files else "absent")
+                print(f"  {cid}/{sid}: {len(files)} clip(s), {sum(f['bytes'] for f in files) / 1e6:.2f} MB kept, "
+                      f"≤ {est / MB:.1f} MB read", flush=True)
+            except Deferred as ex:
+                self.wait(cid, sid, str(ex))
+                if "deadline" in str(ex):
+                    return
+            except Exception as ex:  # noqa: BLE001
+                self.fail(cid, sid, ex)
+
+    def run_vs30(self):
+        def tiles_of(clip):
+            return [("v1", VS30_URL)]
+        self.run_windows("vs30", tiles_of, lambda name: "vs30_global_v1.tif",
+                         lambda url, clip, out, charge: clip_vs30(clip, out, url, charge))
+
+    def run_gebco(self):
+        self.run_windows("gebco", gebco_tiles, lambda name: f"gebco_2026_{name}.tif",
+                         lambda url, clip, out, charge: clip_raster("/vsicurl/" + url, clip, out, charge))
+
+    def run_glo30(self):
+        self.run_windows("glo30_dem", lambda clip: [(n, d) for n, d, _ in glo30_tiles(clip)],
+                         lambda name: f"glo30_dem_{name}.tif",
+                         lambda url, clip, out, charge: clip_raster("/vsicurl/" + url, clip, out, charge))
+        self.run_windows("glo30_wbm", lambda clip: [(n, w) for n, _, w in glo30_tiles(clip)],
+                         lambda name: f"glo30_wbm_{name}.tif",
+                         lambda url, clip, out, charge: clip_raster("/vsicurl/" + url, clip, out, charge))
+
+    def run_worldcover(self):
+        self.run_windows("worldcover", worldcover_tiles, lambda name: f"worldcover_{name}.tif",
+                         lambda url, clip, out, charge: clip_raster("/vsicurl/" + url, clip, out, charge))
+
+    def run_pelletier(self):
+        folder = os.path.join(OWNER_DIR, "pelletier")
+        files = sorted(f for f in os.listdir(folder) if f.lower().endswith(".tif")) if os.path.isdir(folder) else []
+        for c in self.cities:
+            cid = c["id"]
+            if not self.due(cid, "pelletier"):
+                continue
+            m = self.manifests[cid]
+            if not files:
+                if self.plan_only:
+                    self.plan.setdefault(cid, {})["pelletier"] = {"status": "needs_owner"}
+                    continue
+                e = {"status": "needs_owner", "reason": SOURCES["pelletier"]["note"],
+                     "datasetId": SOURCES["pelletier"]["datasetId"], "lastAttempt": now_iso()}
+                m.set("pelletier", e)
+                m.save()
+                continue
+            if self.plan_only or not raster_libs():
+                continue
+            try:
+                out_files, inputs = [], []
+                for f in files:
+                    src = os.path.join(folder, f)
+                    out = os.path.join(m.dir, "pelletier_" + safe_name(f))
+                    info = clip_raster(src, m.clip, out)
+                    if info:
+                        out_files.append(file_entry(out, shape=info["shape"]))
+                        inputs.append({"file": f, "sha256": file_digests(src)["sha256"], "window": info["window"]})
+                self.done(cid, "pelletier", out_files, inputs)
+            except Exception as ex:  # noqa: BLE001
+                self.fail(cid, "pelletier", ex)
+
+    # GHSL tiles ----------------------------------------------------------------------------------------------
+    def _partial(self, cid, sid, tid):
+        """Record of one tile's clip for a city whose other tile(s) are still to come (a city across two tiles)."""
+        return os.path.join(self.manifests[cid].dir, "_partial", f"{FILE_PREFIX[sid]}_{tid}.json")
+
+    def run_ghsl(self):
+        tiles = load_ghsl_tiles()
+        for sid in ("ghsl_built_s_2020", "ghsl_built_s_1975", "ghsl_built_h"):
+            pending = [c for c in self.cities if self.due(c["id"], sid)]
+            by_tile = {}
+            for c in pending:
+                for tid in ghsl_tiles_for_bbox(tiles, self.manifests[c["id"]].clip):
+                    by_tile.setdefault(tid, []).append(c["id"])
+            if self.plan_only:
+                for tid, cids in sorted(by_tile.items()):
+                    url = ghsl_tile_url(sid, tid)
+                    h = self.http.head(url)
+                    for cid in cids:
+                        self.plan.setdefault(cid, {}).setdefault(sid, {"tiles": []})
+                        self.plan[cid][sid]["tiles"].append(tid)
+                    self.plan.setdefault("_downloads", []).append({"source": sid, "tile": tid, "url": url,
+                                                                    "bytes": h.get("length"), "cities": cids})
+                continue
+            if not raster_libs():
+                for c in pending:
+                    self.wait(c["id"], sid, "numpy/rasterio not installed in this interpreter")
+                continue
+            clips = {c["id"]: {} for c in pending}          # cid -> tid -> (file entry, input) or None
+            stop = False
+            for tid in sorted(by_tile, key=lambda t: (-len(by_tile[t]), t)):
+                if stop:
+                    break
+                url = ghsl_tile_url(sid, tid)
+                zpath = os.path.join(TILE_DIR, f"{SOURCES[sid]['product'][1]}_V1_0_{tid}.zip")
+                for cid in by_tile[tid]:                     # clips made by an earlier, interrupted run
+                    done_before = read_json(self._partial(cid, sid, tid), None)
+                    out = os.path.join(self.manifests[cid].dir, f"{FILE_PREFIX[sid]}_{tid}.tif")
+                    if isinstance(done_before, dict) and os.path.exists(out) and \
+                            file_digests(out)["sha256"] == done_before.get("file", {}).get("sha256"):
+                        clips[cid][tid] = (done_before["file"], done_before["input"])
+                todo = [cid for cid in by_tile[tid] if tid not in clips[cid]]
+                if not todo:
+                    continue
+                try:
+                    if os.path.exists(zpath):
+                        os.utime(zpath, None)
+                        got = read_json(zpath + ".json", None) or {"url": url, "bytes": os.path.getsize(zpath),
+                                                                  "sha256": file_digests(zpath)["sha256"]}
+                    else:
+                        h = self.http.head(url)
+                        if h["status"] == 404:
+                            for cid in by_tile[tid]:
+                                clips[cid][tid] = None
+                            continue
+                        if h["status"] != 200:
+                            raise SourceError(f"{url}: HTTP {h['status']}")
+                        prune_tile_cache(keep=set(), limit=max(0, TILE_CACHE_MAX_BYTES - (h["length"] or 0)))
+                        got = download(self.http, url, zpath, h["length"], validate=check_zip)
+                        got["lastModified"] = h.get("lastModified")
+                        write_json_atomic(zpath + ".json", {k: v for k, v in got.items() if k != "downloadedNow"})
+                        print(f"  {sid} {tid}: {got['bytes'] / 1e6:.0f} MB downloaded and checked", flush=True)
+                    member = _zip_member(zpath)
+                    for cid in todo:
+                        m = self.manifests[cid]
+                        out = os.path.join(m.dir, f"{FILE_PREFIX[sid]}_{tid}.tif")
+                        os.makedirs(m.dir, exist_ok=True)
+                        info = clip_raster(member, m.clip, out)
+                        if info is None:
+                            clips[cid][tid] = None
+                            continue
+                        clips[cid][tid] = (file_entry(out, tile=tid, shape=info["shape"]),
+                                           {"url": url, "bytes": got["bytes"], "sha256": got["sha256"],
+                                            "zipCrcChecked": True, "lastModified": got.get("lastModified"),
+                                            "window": info["window"]})
+                        write_json_atomic(self._partial(cid, sid, tid), {"file": clips[cid][tid][0],
+                                                                        "input": clips[cid][tid][1]})
+                    remove_quietly(zpath, zpath + ".json")      # every city of this tile is clipped: keep nothing
+                except Deferred as ex:
+                    for cid in todo:
+                        self.wait(cid, sid, str(ex))
+                    if "deadline" in str(ex):
+                        stop = True
+                except Exception as ex:  # noqa: BLE001
+                    for cid in todo:
+                        self.fail(cid, sid, ex)
+                        clips[cid]["_error"] = True
+            for c in pending:
+                cid = c["id"]
+                need = ghsl_tiles_for_bbox(tiles, self.manifests[cid].clip)
+                have = clips[cid]
+                if have.get("_error") or any(t not in have for t in need):
+                    continue
+                files = [have[t][0] for t in need if have[t]]
+                inputs = [have[t][1] if have[t] else {"url": ghsl_tile_url(sid, t), "status": "absent (ocean tile)"}
+                          for t in need]
+                self.done(cid, sid, files, inputs, status="done" if files else "absent")
+                for t in need:
+                    remove_quietly(self._partial(cid, sid, t))
+                print(f"  {cid}/{sid}: {len(files)} clip(s), {sum(f['bytes'] for f in files) / 1e6:.2f} MB kept", flush=True)
+        if not self.plan_only:
+            keep = set()
+            for sid in ("ghsl_built_s_2020", "ghsl_built_s_1975", "ghsl_built_h"):
+                for c in self.cities:
+                    if self.due(c["id"], sid):
+                        for tid in ghsl_tiles_for_bbox(tiles, self.manifests[c["id"]].clip):
+                            keep.add(f"{SOURCES[sid]['product'][1]}_V1_0_{tid}.zip")
+            prune_tile_cache(keep=keep, limit=0)
+
+    # OpenStreetMap -------------------------------------------------------------------------------------------
+    def run_osm(self):
+        pending = [c for c in self.cities if self.due(c["id"], "osm")]
+        if not pending:
+            return
+        if not self.plan_only and not osm_libs():
+            for c in pending:
+                self.wait(c["id"], "osm", "pyosmium (osmium) or numpy not installed in this interpreter")
+            return
+        try:
+            feats = geofabrik_index(self.http)
+        except Deferred as ex:
+            for c in pending:
+                self.wait(c["id"], "osm", str(ex))
+            return
+        except Exception as ex:  # noqa: BLE001
+            for c in pending:
+                self.fail(c["id"], "osm", ex)
+            return
+        sizes, resolved = {}, {}
+
+        def size_of(fid, url):
+            if fid not in sizes:
+                try:
+                    resolved[fid] = resolve_extract(self.http, url)
+                    sizes[fid] = resolved[fid]["bytes"]
+                except Deferred:
+                    raise
+                except Exception as ex:  # noqa: BLE001
+                    print(f"  Geofabrik {fid}: {ex}", flush=True)
+                    sizes[fid] = None
+            return sizes[fid]
+
+        plans = {}
+        for c in pending:
+            cid = c["id"]
+            m = self.manifests[cid]
+            pts = bbox_points(m.clip)
+            cands = candidate_extracts(feats, m.clip, pts)
+            try:
+                for f in cands:
+                    size_of(f["id"], f["pbf"])
+            except Deferred as ex:
+                self.wait(cid, "osm", str(ex))
+                continue
+            plan = plan_cover(cands, pts, sizes, self.lim.cap)
+            if plan["ids"] is None:
+                self.wait(cid, "osm", plan["reason"])
+                if self.plan_only:
+                    self.plan.setdefault(cid, {})["osm"] = {"extracts": None, "reason": plan["reason"]}
+                continue
+            plans[cid] = plan["ids"]
+            if self.plan_only:
+                self.plan.setdefault(cid, {})["osm"] = {
+                    "extracts": [{"id": i, "url": resolved[i]["url"], "bytes": sizes[i], "date": resolved[i]["date"]}
+                                 for i in plan["ids"]],
+                    "bytes": plan["bytes"],
+                    "candidates": {f["id"]: sizes.get(f["id"]) for f in cands}}
+        if self.plan_only:
+            return
+        by_extract = {}
+        for c in pending:
+            for fid in plans.get(c["id"], []):
+                by_extract.setdefault(fid, []).append(c["id"])
+        pieces_dir = lambda cid: os.path.join(self.manifests[cid].dir, "_osm_pieces")  # noqa: E731
+        current = set()
+        for fid in sorted(by_extract, key=lambda f: (-len(by_extract[f]), sizes[f], f)):
+            cids = [cid for cid in by_extract[fid] if not fresh_piece(os.path.join(pieces_dir(cid), safe_name(fid) + ".osm.pbf"))]
+            if not cids:
+                continue
+            info = self.unfinished_download(fid, resolved[fid]["url"]) or resolved[fid]
+            fname = info["url"].rsplit("/", 1)[-1]
+            raw = os.path.join(DL_DIR, safe_name(fid) + "--" + fname)
+            current.add(os.path.basename(raw))
+            keep_raw = False
+            try:
+                self.lim.check_time(f"osm {fid}")
+                if not os.path.exists(raw) and self.lim.time_left() < clip_reserve_s(info["bytes"]):
+                    raise Deferred(f"osm {fid}: too little time left in this run to download and clip "
+                                   f"{info['bytes'] / MB:.0f} MB (next run)")
+                md5 = parse_md5(self.http.get_small(info["url"] + ".md5", SMALL_MAX_BYTES).decode("ascii", "replace"), fname)
+                got = download(self.http, info["url"], raw, info["bytes"], md5=md5)
+                print(f"  osm {fid}: {got['bytes'] / 1e6:.0f} MB downloaded ({got['downloadedNow'] / 1e6:.0f} MB now), "
+                      f"md5 verified; clipping for {', '.join(cids)}", flush=True)
+                if self.lim.time_left() < clip_reserve_s(info["bytes"]):
+                    keep_raw = True
+                    raise Deferred(f"osm {fid}: downloaded; too little time left to clip it in this run (next run)")
+                targets = []
+                for cid in cids:
+                    os.makedirs(pieces_dir(cid), exist_ok=True)
+                    targets.append({"id": cid, "bbox": self.manifests[cid].clip,
+                                    "out": os.path.join(pieces_dir(cid), safe_name(fid) + ".osm.pbf")})
+                t0 = time.time()
+                counts = clip_osm(raw, targets, deadline=self.lim.deadline)
+                print(f"  osm {fid}: clipped in {time.time() - t0:.0f} s: {counts}", flush=True)
+                for t in targets:
+                    write_json_atomic(t["out"] + ".json", {
+                        "extract": fid, "url": info["url"], "bytes": got["bytes"], "md5": got["md5"],
+                        "md5Verified": True, "sha256": got["sha256"], "date": info["date"],
+                        "lastModified": info.get("lastModified"), "counts": counts[t["id"]], "clipped": now_iso()})
+                remove_quietly(raw)
+            except Deferred as ex:
+                keep_raw = keep_raw or "during the OSM clip" in str(ex)
+                for cid in cids:
+                    self.wait(cid, "osm", str(ex))
+                if "deadline" in str(ex):
+                    break
+            except Exception as ex:  # noqa: BLE001
+                for cid in cids:
+                    self.fail(cid, "osm", ex)
+            finally:
+                if not keep_raw:
+                    remove_quietly(raw)      # a raw extract never outlives its clip (or a failure)
+        # transient files no plan needs any more: extracts of no pending city, parts idle for a week, raw extracts
+        # kept for a cut clip for more than a day
+        if os.path.isdir(DL_DIR):
+            active = tuple(safe_name(f) + "--" for f in by_extract)
+            for name in os.listdir(DL_DIR):
+                path = os.path.join(DL_DIR, name)
+                age = time.time() - os.path.getmtime(path)
+                raw_done = name.endswith(".osm.pbf")
+                if not name.startswith(active) or age > 7 * 86400 or (raw_done and age > 86400 and name not in current):
+                    remove_quietly(path)
+        # cities whose pieces are all there: merge, record, drop the pieces
+        for c in pending:
+            cid = c["id"]
+            ids = plans.get(cid)
+            if not ids:
+                continue
+            pd = pieces_dir(cid)
+            pieces = [os.path.join(pd, safe_name(fid) + ".osm.pbf") for fid in ids]
+            if not all(os.path.exists(p) for p in pieces):
+                continue
+            m = self.manifests[cid]
+            out = os.path.join(m.dir, "osm.osm.pbf")
+            try:
+                metas = [read_json(p + ".json", {}) for p in pieces]
+                if len(pieces) == 1:
+                    os.replace(pieces[0], out)
+                else:
+                    merge_osm(pieces, out)
+                dates = sorted({x.get("date") or "?" for x in metas})
+                inputs = [{"extract": x.get("extract"), "url": x.get("url"), "bytes": x.get("bytes"), "md5": x.get("md5"),
+                           "md5Verified": x.get("md5Verified"), "sha256": x.get("sha256"), "date": x.get("date"),
+                           "counts": x.get("counts")} for x in metas]
+                self.done(cid, "osm", [file_entry(out, osmDate=dates[-1])], inputs,
+                          {"sourceVersion": "geofabrik " + "+".join(dates), "osmDates": dates,
+                           "tagsKept": {"nodes": [NODE_KEYS, {k: sorted(v) for k, v in NODE_VALUES.items()}],
+                                        "ways": [WAY_KEYS, {k: sorted(v) for k, v in WAY_VALUES.items()}],
+                                        "areaRelations": [AREA_REL_KEYS, {k: sorted(v) for k, v in AREA_REL_VALUES.items()}],
+                                        "railRoutes": sorted(RAIL_ROUTES)}})
+                shutil.rmtree(pd, ignore_errors=True)
+                print(f"  {cid}/osm: {os.path.getsize(out) / 1e6:.1f} MB kept ({len(pieces)} extract(s))", flush=True)
+            except Exception as ex:  # noqa: BLE001
+                self.fail(cid, "osm", ex)
+
+    def unfinished_download(self, fid, latest_url):
+        """An extract download of an earlier run (a finished raw file kept because its clip was cut, or a .part) that
+        the server still serves unchanged: Geofabrik keeps its dated files for days, so the work goes on across a
+        date change instead of starting over. Returns {'url', 'bytes', 'date'} or None."""
+        if not os.path.isdir(DL_DIR):
+            return None
+        prefix = safe_name(fid) + "--"
+        folder = latest_url.rsplit("/", 1)[0]
+        for name in sorted(os.listdir(DL_DIR), reverse=True):
+            if not name.startswith(prefix):
+                continue
+            fname = name[len(prefix):]
+            if fname.endswith(".part"):
+                fname = fname[:-len(".part")]
+            if not DATED_PBF.search(fname) or folder + "/" + fname == latest_url:
+                continue
+            have = os.path.getsize(os.path.join(DL_DIR, name))
+            try:
+                h = self.http.head(folder + "/" + fname)
+            except Exception:  # noqa: BLE001
+                return None
+            if h["status"] == 200 and isinstance(h.get("length"), int) and h["length"] >= have:
+                m = DATED_PBF.search(fname)
+                return {"url": folder + "/" + fname, "bytes": h["length"],
+                        "date": f"20{m.group(1)}-{m.group(2)}-{m.group(3)}", "lastModified": h.get("lastModified")}
+        return None
+
+    # all -----------------------------------------------------------------------------------------------------
+    def run(self):
+        steps = {"vs30": self.run_vs30, "gebco": self.run_gebco, "glo30": self.run_glo30,
+                 "worldcover": self.run_worldcover, "pelletier": self.run_pelletier, "ghsl": self.run_ghsl,
+                 "osm": self.run_osm}
+        import contextlib
+        env = contextlib.nullcontext()
+        if raster_libs():
+            import rasterio
+            env = rasterio.Env(**GDAL_ENV)
+        with env:
+            for g in GROUPS:
+                if g not in self.groups:
+                    continue
+                if self.lim.time_left() <= 0 and not self.plan_only:
+                    self.notes.append(f"deadline before {g}")
+                    break
+                print(f"== {g}", file=sys.stderr if self.plan_only else sys.stdout, flush=True)
+                steps[g]()
+
+
+def _is_not_found(ex):
+    text = str(ex)
+    return "404" in text or "does not exist in the file system" in text or "No such file" in text
+
+
+def _zip_member(zpath):
+    with zipfile.ZipFile(zpath) as z:
+        tifs = [n for n in z.namelist() if n.lower().endswith(".tif")]
+    if not tifs:
+        raise SourceError(f"no GeoTIFF in {zpath}")
+    return f"/vsizip/{zpath}/{tifs[0]}"
+
+
+def prune_tile_cache(keep, limit):
+    """Remove tile zips not in `keep` (oldest access first) until the cache is at most `limit` bytes; `limit=0`
+    removes every tile not in `keep`."""
+    try:
+        names = [n for n in os.listdir(TILE_DIR) if n.endswith(".zip")]
+    except FileNotFoundError:
+        return
+    files = sorted((os.path.getatime(os.path.join(TILE_DIR, n)), n) for n in names)
+    total = sum(os.path.getsize(os.path.join(TILE_DIR, n)) for n in names)
+    for _, n in files:
+        if total <= limit and limit > 0:
+            break
+        if n in keep:
+            continue
+        p = os.path.join(TILE_DIR, n)
+        total -= os.path.getsize(p)
+        remove_quietly(p, p + ".json")
+
+
+# ---------------------------------------------------------------------------------------------- reports
+def summarise(job, started, note):
+    cities = {}
+    kept = 0
+    for cid, m in job.manifests.items():
+        row = {}
+        for sid in SOURCES:
+            e = m.entry(sid)
+            if not e:
+                continue
+            row[sid] = e.get("status")
+            kept += sum(f.get("bytes", 0) for f in e.get("files", []))
+        cities[cid] = row
+    transient = 0
+    for d in (DL_DIR, TILE_DIR):
+        if os.path.isdir(d):
+            transient += sum(os.path.getsize(os.path.join(d, n)) for n in os.listdir(d))
+    return {"updated": now_iso(), "started": started, "note": note, "cities": cities, "keptBytes": kept,
+            "transientBytesNow": transient, "networkBytesThisRun": job.lim.used, "budgetBytes": job.lim.budget,
+            "requestsThisRun": job.http.requests, "waiting": job.waiting, "notes": job.notes}
+
+
+def write_reports(job, started, note):
+    s = summarise(job, started, note)
+    write_json_atomic(SUMMARY_FILE, s)
+    catalogue = {"schema": SCHEMA, "updated": s["updated"],
+                 "doc": "Open-data sources fetched and clipped by fleet/layer_sources.py (metroline-ops) for the "
+                        "per-city layers; one manifest per city in <city>/sources.json. Private: never served.",
+                 "sources": {sid: {k: v for k, v in meta.items() if k not in ("product", "group")}
+                             for sid, meta in SOURCES.items()},
+                 "cities": s["cities"], "keptBytes": s["keptBytes"]}
+    write_json_atomic(CATALOGUE, catalogue)
+    return s
+
+
+# ---------------------------------------------------------------------------------------------- main
+def plan_totals(plan):
+    """The plan with '_totals': every extract and tile counted once (a shared extract serves several cities)."""
+    extracts = {}
+    for cid, v in plan.items():
+        for e in ((v.get("osm") or {}).get("extracts") or []) if isinstance(v, dict) and not cid.startswith("_") else []:
+            extracts[e["id"]] = e["bytes"]
+    tiles = sum(d.get("bytes") or 0 for d in plan.get("_downloads", []))
+    out = dict(plan)
+    out["_totals"] = {"osmExtracts": len(extracts), "osmBytes": sum(extracts.values()),
+                      "largestOsmExtract": max(extracts.values(), default=0),
+                      "ghslTiles": len(plan.get("_downloads", [])), "ghslBytes": tiles,
+                      "largestGhslTile": max((d.get("bytes") or 0 for d in plan.get("_downloads", [])), default=0)}
+    return out
+
+
+def load_cities(path, only):
+    doc = read_json(path, None)
+    cities = doc.get("cities") if isinstance(doc, dict) else None
+    if not isinstance(cities, list):
+        raise SystemExit(f"{path}: no 'cities' list")
+    out = [{"id": c["id"], "name": c.get("name", c["id"]), "bbox": c["bbox"]} for c in cities
+           if isinstance(c, dict) and c.get("id") and isinstance(c.get("bbox"), list) and len(c["bbox"]) == 4]
+    if only:
+        want = [x.strip() for x in only.split(",") if x.strip()]
+        known = {c["id"]: c for c in out}
+        unknown = [w for w in want if w not in known]
+        if unknown:
+            raise SystemExit(f"--only: unknown ids {unknown}")
+        out = [known[w] for w in want]
+    return out
+
+
+def guard_thresholds():
+    cfg = read_json(os.path.join(REPO, "jobs.json"), {})
+    th, _ = guard.thresholds(cfg.get("guard") if isinstance(cfg, dict) else None)
+    return th
+
+
+def _on_term(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--cities", default=os.path.join(HERE, "cities.pinned.json"))
+    ap.add_argument("--only", default=None)
+    ap.add_argument("--sources", default=",".join(GROUPS), help="any of " + ",".join(GROUPS))
+    ap.add_argument("--budget-minutes", type=float, default=45)
+    ap.add_argument("--budget-mb", type=float, default=2000)
+    ap.add_argument("--max-download-mb", type=float, default=1024)
+    ap.add_argument("--refresh-days", type=float, default=90)
+    ap.add_argument("--margin-km", type=float, default=CLIP_MARGIN_KM)
+    ap.add_argument("--plan", action="store_true", help="only look (index, HEAD requests): print what a run would fetch")
+    a = ap.parse_args(argv)
+    groups = [g.strip() for g in a.sources.split(",") if g.strip()]
+    bad = [g for g in groups if g not in GROUPS]
+    if bad:
+        raise SystemExit(f"--sources: unknown {bad}")
+    if a.max_download_mb > a.budget_mb:
+        raise SystemExit("--max-download-mb must not exceed --budget-mb (a capped file must fit one run)")
+    cities = load_cities(a.cities, a.only)
+    signal.signal(signal.SIGTERM, _on_term)
+    os.makedirs(ROOT, exist_ok=True)
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another layer_sources run holds the lock: nothing to do", flush=True)
+        return 0
+    started = now_iso()
+    deadline = time.time() + a.budget_minutes * 60
+    lim = Limits(a.budget_mb * MB, deadline, a.max_download_mb * MB, guard_thresholds())
+    http = Http(lim)
+    job = Job(cities, groups, lim, http, a.refresh_days, a.margin_km, plan_only=a.plan)
+    note = "interrupted"
+    try:
+        if not a.plan:
+            ok, why = lim.disk_gate(0)
+            if not ok:
+                note = "not started: " + why
+                print(note, flush=True)
+                return 0
+        job.run()
+        note = "plan only" if a.plan else ("ok" if not job.waiting else "partial: some sources wait for the next run")
+        return 0
+    finally:
+        if a.plan:
+            print(json.dumps(plan_totals(job.plan), indent=2, ensure_ascii=False))
+        else:
+            s = write_reports(job, started, note)
+            print(f"run: {note}; network {s['networkBytesThisRun'] / 1e6:.0f} MB of {s['budgetBytes'] / 1e6:.0f}; kept "
+                  f"{s['keptBytes'] / 1e6:.1f} MB; transient now {s['transientBytesNow'] / 1e6:.0f} MB; "
+                  f"waiting {sum(len(v) for v in s['waiting'].values())}", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
