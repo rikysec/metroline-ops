@@ -328,7 +328,7 @@ def test_shipped_jobs_json():
     cfg = read(os.path.join(ROOT, "jobs.json"))
     assert ops.validate_jobs(cfg, repo=ROOT) == []
     jobs = {j["id"]: j for j in cfg["jobs"]}
-    assert [j["id"] for j in cfg["jobs"]] == ["health", "pinned_terrain", "poi_fleet", "grid_fleet"]
+    assert [j["id"] for j in cfg["jobs"]] == ["health", "pinned_terrain", "poi_fleet", "grid_fleet", "layer_sources"]
     assert jobs["health"]["every_minutes"] == 10 and not jobs["health"].get("heavy")
     assert jobs["pinned_terrain"]["every_minutes"] == 1440 and not jobs["pinned_terrain"].get("heavy")
     poi, grid = jobs["poi_fleet"], jobs["grid_fleet"]
@@ -339,6 +339,11 @@ def test_shipped_jobs_json():
     assert grid["timeout_minutes"] > 45 and poi["timeout_minutes"] > 50
     # Overpass: two runs a day of at most 35 cities stay under 100 queries a day
     assert 24 * 60 / poi["every_minutes"] * 35 <= 100
+    layers = jobs["layer_sources"]
+    assert layers["heavy"] is True and layers["every_minutes"] >= 360 and layers["timeout_minutes"] > 45
+    assert layers["cmd"][1:] == ["fleet/layer_sources.py", "--budget-minutes", "45", "--budget-mb", "2000",
+                                 "--max-download-mb", "1024"]
+    assert "fleet/layer_sources.py" in ops.HEAVY_SCRIPTS
     sys.modules.pop("ops_agent", None)
 
 
