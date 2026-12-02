@@ -159,8 +159,13 @@ Caddy serves only `.json` and `.json.gz` names under `/demand/` (plus `_ops/stat
 
 ## A seeded folder (moving the data host)
 
-When the served folder is copied in from another host (the deploy tool seeds a verified snapshot, then a first tick
-runs), the job state is empty but the files are there. The fleets never treat that as "nothing baked":
+When the served folder is copied in from another host (the deploy tool seeds a verified snapshot, then the data jobs
+are deployed), the job state is empty but the files are there. The fleets never treat that as "nothing baked". They
+adopt at the start of their first run that the guard lets start: on a freshly deployed host that is normally the
+second tick, at least 10 minutes after the deploy, because the start gate needs a pageout sample 5-30 minutes old (it
+also waits for free disk, memory and the night window). Until then both heavy jobs show `waiting (guard)`, the status
+has no fleet counts and no catalogue is written. The seeding itself never adopts: that would be work outside the
+guard.
 
 * **Adoption.** `ghsl_fleet.py` and `poi_fleet.py` first adopt every served file the state does not know (both also
   have `--adopt-only`, which touches only the private state). A GHSL city is adopted when its grid and terrain
