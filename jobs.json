@@ -57,6 +57,25 @@
         "60"
       ],
       "note": "GHSL demand grids + terrain (GLO-30 + WorldCover water) for the top-1000 cities: <=60 cities per 45-minute run every 3 hours during the initial bake (then every_minutes 10080: weekly), tile-first; the 8 hand-baked cities are never touched"
+    },
+    {
+      "id": "layer_sources",
+      "enabled": true,
+      "heavy": true,
+      "every_minutes": 360,
+      "timeout_minutes": 55,
+      "guard_retry_minutes": 60,
+      "cmd": [
+        "python3",
+        "fleet/layer_sources.py",
+        "--budget-minutes",
+        "45",
+        "--budget-mb",
+        "2000",
+        "--max-download-mb",
+        "1024"
+      ],
+      "note": "open data for the next layers (OSM from Geofabrik extracts, GHSL BUILT-S 2020/1975 + BUILT-H, GLO-30, WorldCover, Vs30, GEBCO) fetched and CLIPPED to the 8 launch cities into the private state folder (layer_src/), nothing served; <=2 GB of network and <=1 GB per file per run, disk gate guard start + 2x the file; a few runs to complete (~3.5 GB in all), then only the 90-day OSM refresh"
     }
   ]
 }

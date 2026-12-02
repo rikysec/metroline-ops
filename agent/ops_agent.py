@@ -65,7 +65,7 @@ JOB_NICE = 15
 NICE = "/usr/bin/nice"
 TASKPOLICY = "/usr/sbin/taskpolicy"
 JOB_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-HEAVY_SCRIPTS = ("fleet/ghsl_fleet.py", "fleet/poi_fleet.py")
+HEAVY_SCRIPTS = ("fleet/ghsl_fleet.py", "fleet/poi_fleet.py", "fleet/layer_sources.py")
 COMMANDS_DONE_KEEP = 500
 EXIT_EOF_WAIT_S = 10             # after the job exits, wait this long for its output pipe to close
 
@@ -372,6 +372,7 @@ class Status:
     def _refresh(self):
         self.priv["fleet"] = read_json(os.path.join(STATE, "poi_fleet_summary.json"), None)
         self.priv["grid_fleet"] = read_json(os.path.join(STATE, "ghsl_fleet_summary.json"), None)
+        self.priv["layer_sources"] = read_json(os.path.join(STATE, "layer_sources_summary.json"), None)
         self.priv["health"] = read_json(os.path.join(STATE, "health.json"), None)
 
     def publish(self):

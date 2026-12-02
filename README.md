@@ -35,8 +35,8 @@ until they are deleted from the repository; do not use them.
 | `agent/health.py` | job `health` | local Caddy answers with the right cache headers; served file counts |
 | `jobs.json` | release | the job table (cadence, timeout, heavy, guard thresholds) |
 | `fleet/mtl_paths.py` | imported by everything | the one place where paths are decided (environment variables below) |
-| `fleet/*.py` | jobs | the bakes (POI, GHSL grids and terrain, pinned terrain) |
-| `~/mtld/state/` | private | job state, logs, Overpass cache (14 days), GHSL tile cache (≤ 3 GB), `worldbank.json`, `private_status.json`, command inbox |
+| `fleet/*.py` | jobs | the bakes (POI, GHSL grids and terrain, pinned terrain) and the layer sources (fetch and clip only) |
+| `~/mtld/state/` | private | job state, logs, Overpass cache (14 days), GHSL tile cache (≤ 3 GB), `worldbank.json`, `private_status.json`, command inbox, `layer_src/` (clipped open data, below) |
 | `~/mtld/data/demand/` | served | the files, plus `_ops/status.json` |
 
 Paths come from `fleet/mtl_paths.py`: `METROLINE_HOME` (default `~/mtld`), `METROLINE_OPS_REPO` (default: this
@@ -56,6 +56,7 @@ Caddy, the tunnel or launchd, or reads a secret.
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
 | `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use |
 | `grid_fleet` | 3 h (weekly once the initial bake is done) | yes | `--budget-minutes 45 --max-cities 60`; after a guard stop it may retry after 60 minutes |
+| `layer_sources` | 6 h | yes | `--budget-minutes 45 --budget-mb 2000 --max-download-mb 1024`: open data for the next layers, fetched and clipped to the 8 launch cities (below); a few runs to complete, then only the 90-day OpenStreetMap refresh; after a guard stop it may retry after 60 minutes |
 
 Every job (and every one-shot command) runs under `taskpolicy -b` (background CPU, I/O and network) at nice 15.
 To change a cadence or a budget: edit `jobs.json`, commit, deploy.
@@ -143,6 +144,38 @@ their grids and identical to the app's test fixtures — lives in `fleet/pinned_
 `fleet/publish_pinned_terrain.py` checks each file (gunzip, own `cityId`, layers sized rows × cols, geometry equal to
 the served `grid_<id>.json.gz`) and publishes it atomically when missing or different.
 
+## Layer sources (fetch and clip only)
+
+`fleet/layer_sources.py` prepares the inputs of the next per-city layers (terrain v2, `built_`, `infra_`, `rail_`,
+`ground_`) for the 8 launch cities of `fleet/cities.pinned.json` (`--cities` takes any list with the same shape). It
+only downloads and clips: nothing is baked onto the game grid and nothing goes to the served folder. Everything lands
+in `~/mtld/state/layer_src/<city>/`, cut to the city bbox + 3 km, in each source's own grid (no resampling), with a
+`sources.json` manifest per city (URL, exact licence, version or date, bytes downloaded, checksums, attribution, and
+name, size, sha256 and window of every file) and a catalogue in `layer_src/sources.json`. The agent copies the run
+summary (`layer_sources_summary.json`) into the private status.
+
+| Source | How | Licence | 8 cities |
+|---|---|---|---|
+| OpenStreetMap, Geofabrik extracts | the smallest extract, or set of extracts, whose polygons cover the box (Geofabrik index, a week in cache); the dated file behind `-latest` (resumable across days), md5 checked, clipped with pyosmium in five streaming passes (no location index, no dense id bitmap), raw file deleted after the clip | ODbL 1.0, © OpenStreetMap contributors | 11 extracts, 2.6 GB downloaded once (largest 597 MB, shared by milano and torino); London 4 counties, New York 2 states |
+| GHS-BUILT-S E2020 and E1975, GHS-BUILT-H ANBH (R2023A, 3″) | the grid fleet's tile scheme and zip check; each tile clipped for every city that needs it and deleted at once (`layer_src/_tiles`, never the grid fleet's cache) | CC BY 4.0, © European Union | 18 tiles, 818 MB (largest 79 MB) |
+| Copernicus GLO-30 DEM + water body mask, ESA WorldCover 2021 v200 | windows of the public COGs over HTTPS | Copernicus DEM licence; CC BY 4.0 | ≤ 330 MB of 1024² blocks read (upper bound, uncompressed) |
+| USGS global Vs30 (30″, Heath et al. 2020) | window of the official HDF5 grid (`global_vs30.grd`) by range requests | public domain | a few chunks per city |
+| GEBCO_2026 (15″) | window of the official uncompressed GeoTIFF tiles on CEDA | GEBCO terms: public domain, credit, not for navigation | ≤ 6 MB per city |
+| Pelletier et al. sediment thickness (ORNL DAAC 1304) | **not fetched**: NASA Earthdata login. GeoTIFFs placed in `layer_src/_owner/pelletier/` are clipped | NASA EOSDIS open data, cite the DOI | — |
+
+Limits: a download starts only if the free disk stays above the guard's start threshold plus twice the file
+(39.2 GB for the largest extract); 1 GB per file, 2 GB of network per run (remote windows charged as whole uncompressed
+blocks); `.part` files resume with Range; 429/5xx back off; the User-Agent names the project only. A verified raw
+extract is deleted once clipped (or when it fails its size/md5 check): an interruption (deadline, guard stop, deploy
+restart) or a failed clip keeps it for the next run, a day at most, and the `.part` files of every unfinished city
+stay even when a run cannot plan it (Geofabrik busy). A source that fails is retried after 6 h, then 24 h, then every
+72 h while it keeps failing. A window tile counts as absent (open sea) only when its server answers 404: GDAL reports
+an outage as "does not exist" too, and that stays an error, retried. Peak transient disk ≈ 0.7 GB (one raw extract
+and its clips; more only while a raw waits for its clip, always under the disk gate); kept ≈ 0.3 GB for the 8
+cities. `--plan` only looks (index and HEAD
+requests) and prints what a run would fetch. The OSM clip needs `osmium` (pyosmium 4.3.2, pinned with its
+dependencies in `fleet/requirements-fleet.txt`); without it, or without rasterio, the sources wait and the run says so.
+
 ## Files the server publishes
 
 ```
@@ -195,3 +228,6 @@ Caddyfile (`public, max-age=86400` on every answer, 404s included, no `nosniff`)
 window, pageout history, sentinel), the agent on a throw-away copy (public/private split, `DEPLOYED`, heavy jobs
 stopped by the sentinel, command inbox), the shipped `jobs.json`, the paths of every script and the pinned lock;
 a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps) and `health.py` against both Caddyfiles.
+
+`tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
+are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all).
