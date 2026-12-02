@@ -1341,6 +1341,21 @@ class Job:
         return charge
 
     # windows over HTTP ---------------------------------------------------------------------------------------
+    def confirmed_absent(self, url):
+        """True only when the server itself says the file does not exist (HEAD 404 or 410; S3 answers 404 for a
+        missing GLO-30 ocean tile). GDAL reports every failed open over /vsicurl the same way ("does not exist in the
+        file system"): a timeout, a reset, a 403 or a 5xx after its own retries. An absence is recorded for good (it
+        is never fetched again), so anything short of a 404 stays an error and is retried. A local path: missing."""
+        if not re.match(r"https?://", url):
+            return not os.path.exists(url)
+        try:
+            h = self.http.head(url)
+        except Deferred:
+            raise
+        except Exception:  # noqa: BLE001 — the server could not say: not confirmed
+            return False
+        return h["status"] in (404, 410)
+
     def run_windows(self, sid, tiles_of, file_of, reader):
         """A window source: per city, every tile the box touches is read by window and written as one clip."""
         for c in self.cities:
@@ -1364,10 +1379,10 @@ class Job:
                     except Deferred:
                         raise
                     except Exception as ex:  # noqa: BLE001
-                        if _is_not_found(ex):
+                        if _is_not_found(ex) and self.confirmed_absent(url):
                             inputs.append({"url": url, "status": "absent (no tile: open sea or outside coverage)"})
                             continue
-                        raise
+                        raise          # an outage is an error (retried), never an absence (kept for good)
                     if info is None:
                         inputs.append({"url": url, "status": "does not cover the box"})
                         continue
@@ -1751,6 +1766,8 @@ class Job:
 
 
 def _is_not_found(ex):
+    """The reader's error looks like a missing file (to be confirmed with Job.confirmed_absent: GDAL says the same
+    for an outage)."""
     text = str(ex)
     return "404" in text or "does not exist in the file system" in text or "No such file" in text
 

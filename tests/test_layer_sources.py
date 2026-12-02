@@ -60,6 +60,7 @@ class Server:
         self.files, self.redirects, self.log = {}, {}, []
         self.cut_next = {}       # path -> bytes to send before dropping the connection (once)
         self.busy_next = {}      # path -> number of 429 answers to give first
+        self.busy_code = {}      # path -> the status of those answers instead of 429 (e.g. 503)
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -77,7 +78,7 @@ class Server:
                     return
                 if outer.busy_next.get(path):
                     outer.busy_next[path] -= 1
-                    self.send_response(429)
+                    self.send_response(outer.busy_code.get(path, 429))
                     self.send_header("Retry-After", "1")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -630,3 +631,54 @@ def test_osm_run_covers_a_city_with_two_extracts_merges_and_cleans_up(ls, server
     n = len(server.log)
     ls.Job([city], ["osm"], lim, ls.Http(lim), refresh_days=90, margin_km=0).run()        # nothing due, nothing asked
     assert len(server.log) == n
+
+
+# ---------------------------------------------------------------------------------------------- interruptions and failures
+# These run without pyosmium and rasterio: the raster reader is a stand-in, the HTTP answers are real (local).
+GDAL_MISSING = ("'/vsicurl/{url}' does not exist in the file system, and is not recognized as a supported dataset "
+                "name.")      # what GDAL says for ANY failed open over /vsicurl: 404, but also timeouts, 403, 5xx
+
+
+def run_window_job(ls, server, cid, names, reader):
+    city = {"id": cid, "name": cid, "bbox": [45.0, 9.0, 45.1, 9.1]}
+    lim = limits(ls)
+    job = ls.Job([city], ["gebco"], lim, ls.Http(lim), refresh_days=90, margin_km=0)
+    job.run_windows("gebco", lambda clip: [(n, server.url + f"/{n}.tif") for n in names],
+                    lambda name: f"gebco_{name}.tif", reader)
+    return json.load(open(os.path.join(ls.ROOT, cid, "sources.json")))["sources"]["gebco"]
+
+
+def test_window_tile_is_absent_only_on_a_confirmed_404(ls, server, monkeypatch):
+    monkeypatch.setattr(ls, "raster_libs", lambda: True)
+    server.files["/ok.tif"] = server.files["/flaky.tif"] = b"tile"      # /gone.tif is not there: 404
+    server.busy_next["/flaky.tif"], server.busy_code["/flaky.tif"] = 5, 503
+    calls = []
+
+    def reader(url, clip, out, charge):
+        calls.append(url.rsplit("/", 1)[1])
+        if url.endswith("/ok.tif"):
+            with open(out, "wb") as f:
+                f.write(b"clip")
+            return {"window": [0, 0, 1, 1], "shape": [1, 1], "netBytesMax": 10}
+        raise RuntimeError(GDAL_MISSING.format(url=url))
+
+    # an outage on one of the city's tiles (GDAL says "does not exist", the server answers 503): an error, retried
+    e = run_window_job(ls, server, "outage", ["ok", "flaky"], reader)
+    assert e["status"] == "error" and "does not exist" in e["error"] and e["failures"] == 1
+    # a tile the server says is missing: absent, the city is done with the other tile
+    e = run_window_job(ls, server, "coast", ["ok", "gone"], reader)
+    assert e["status"] == "done" and [f["name"] for f in e["files"]] == ["gebco_ok.tif"]
+    assert e["inputs"][1]["status"].startswith("absent")
+    assert run_window_job(ls, server, "sea", ["gone"], reader)["status"] == "absent"
+    # the reader failed but the file is there (HEAD 200): an error too, never "absent"
+    assert server.busy_next["/flaky.tif"] == 0
+    e = run_window_job(ls, server, "glitch", ["flaky"], reader)
+    assert e["status"] == "error"
+    # once the outage is over, the retry completes the city
+    monkeypatch.setattr(ls, "ERROR_RETRY_S", 0)
+
+    def recovered(url, clip, out, charge):
+        return reader(url.replace("/flaky.tif", "/ok.tif"), clip, out, charge)
+    e = run_window_job(ls, server, "outage", ["ok", "flaky"], recovered)
+    assert e["status"] == "done" and [f["name"] for f in e["files"]] == ["gebco_ok.tif", "gebco_flaky.tif"]
+    assert "failures" not in e and calls.count("gone.tif") == 2
