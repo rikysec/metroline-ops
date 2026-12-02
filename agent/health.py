@@ -5,6 +5,11 @@ Checks Caddy on 127.0.0.1:8095 the way the CDN sees it: a served file answers 20
 a missing file 404 with no-store, the status file no-store; then counts the served files. Writes <state>/health.json
 (PRIVATE: it also holds the free disk; the public status only takes the file counts from it) and prints it.
 Exit 1 when Caddy does not answer or answers with the wrong cache headers. Paths: fleet/mtl_paths.py.
+
+The header checks match the Caddyfile of the server kit (OT-38). A host still running the October 2026 Caddyfile
+(`Cache-Control: public, max-age=86400` on every answer, 404s and `_ops/status.json` included, no nosniff) fails
+three of them, so this job reports ko there until that host serves the kit's Caddyfile: a configuration finding,
+not a fault of this script. Before the data is seeded, cities.json answers 404 and the job is ko as well.
 """
 import json
 import os
@@ -29,7 +34,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# No proxy: the probe talks to the loopback Caddy directly. urllib would otherwise apply the macOS system proxy
+# settings, whose default bypass list does not include 127.0.0.1.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def fetch(path):
