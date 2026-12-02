@@ -165,8 +165,14 @@ summary (`layer_sources_summary.json`) into the private status.
 
 Limits: a download starts only if the free disk stays above the guard's start threshold plus twice the file
 (39.2 GB for the largest extract); 1 GB per file, 2 GB of network per run (remote windows charged as whole uncompressed
-blocks); `.part` files resume with Range; 429/5xx back off; the User-Agent names the project only. Peak transient
-disk ≈ 0.7 GB (one raw extract and its clips); kept ≈ 0.3 GB for the 8 cities. `--plan` only looks (index and HEAD
+blocks); `.part` files resume with Range; 429/5xx back off; the User-Agent names the project only. A verified raw
+extract is deleted once clipped (or when it fails its size/md5 check): an interruption (deadline, guard stop, deploy
+restart) or a failed clip keeps it for the next run, a day at most, and the `.part` files of every unfinished city
+stay even when a run cannot plan it (Geofabrik busy). A source that fails is retried after 6 h, then 24 h, then every
+72 h while it keeps failing. A window tile counts as absent (open sea) only when its server answers 404: GDAL reports
+an outage as "does not exist" too, and that stays an error, retried. Peak transient disk ≈ 0.7 GB (one raw extract
+and its clips; more only while a raw waits for its clip, always under the disk gate); kept ≈ 0.3 GB for the 8
+cities. `--plan` only looks (index and HEAD
 requests) and prints what a run would fetch. The OSM clip needs `osmium` (pyosmium 4.3.2, pinned with its
 dependencies in `fleet/requirements-fleet.txt`); without it, or without rasterio, the sources wait and the run says so.
 
