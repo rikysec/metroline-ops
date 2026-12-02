@@ -35,9 +35,12 @@ Limits (all per run): a download starts only if the free disk stays above the gu
 to <name>.part and resume with HTTP Range; network use stops at --budget-mb (remote window reads are charged with an
 upper bound: whole internal blocks, uncompressed) and at the deadline; 429/5xx answers back off (Retry-After
 honoured); the User-Agent names the project, nobody's address. SIGTERM (the guard's sentinel) ends the run cleanly:
-manifests are written and .part files stay for the next run. Idempotent: a source already clipped at the current
-version is not fetched again; OpenStreetMap is refreshed after --refresh-days. --plan only looks (index + HEAD
-requests) and prints what a run would fetch, with sizes.
+manifests are written, and .part files and verified raw extracts stay for the next run (a raw extract is deleted
+once clipped, or when it fails its size/md5 check; one that waits is reused within a day). A source that fails is
+retried after 6 h, then 24 h, then every 72 h while it keeps failing. A window tile is recorded as absent only when
+the server answers 404 to a HEAD (GDAL says "does not exist" for any failed open, outages included). Idempotent: a
+source already clipped at the current version is not fetched again; OpenStreetMap is refreshed after --refresh-days.
+--plan only looks (index + HEAD requests) and prints what a run would fetch, with sizes.
 
 Raster work needs numpy + rasterio, the OSM clip pyosmium (package `osmium`): all three are pinned in
 fleet/requirements-fleet.txt, so the deployed environment has them. Without them the affected sources wait, nothing
@@ -1594,12 +1597,13 @@ class Job:
                     sizes[fid] = None
             return sizes[fid]
 
-        plans = {}
+        plans, cand_ids = {}, {}
         for c in pending:
             cid = c["id"]
             m = self.manifests[cid]
             pts = bbox_points(m.clip)
             cands = candidate_extracts(feats, m.clip, pts)
+            cand_ids[cid] = [f["id"] for f in cands]
             try:
                 for f in cands:
                     size_of(f["id"], f["pbf"])
@@ -1635,7 +1639,10 @@ class Job:
             fname = info["url"].rsplit("/", 1)[-1]
             raw = os.path.join(DL_DIR, safe_name(fid) + "--" + fname)
             current.add(os.path.basename(raw))
-            keep_raw = False
+            # The raw extract is deleted once it is clipped, and by download() when it fails its own checks (size,
+            # md5). Anything else keeps the verified file for the next run, which reuses it instead of downloading it
+            # again: the deadline, SIGTERM (the guard's sentinel, a deploy restart: SystemExit, which no handler here
+            # catches), a 429 on the .md5, a clip that fails (out of memory). The clean-up below bounds how long.
             try:
                 self.lim.check_time(f"osm {fid}")
                 if not os.path.exists(raw) and self.lim.time_left() < clip_reserve_s(info["bytes"]):
@@ -1646,7 +1653,6 @@ class Job:
                 print(f"  osm {fid}: {got['bytes'] / 1e6:.0f} MB downloaded ({got['downloadedNow'] / 1e6:.0f} MB now), "
                       f"md5 verified; clipping for {', '.join(cids)}", flush=True)
                 if self.lim.time_left() < clip_reserve_s(info["bytes"]):
-                    keep_raw = True
                     raise Deferred(f"osm {fid}: downloaded; too little time left to clip it in this run (next run)")
                 targets = []
                 for cid in cids:
@@ -1661,9 +1667,8 @@ class Job:
                         "extract": fid, "url": info["url"], "bytes": got["bytes"], "md5": got["md5"],
                         "md5Verified": True, "sha256": got["sha256"], "date": info["date"],
                         "lastModified": info.get("lastModified"), "counts": counts[t["id"]], "clipped": now_iso()})
-                remove_quietly(raw)
+                remove_quietly(raw)          # clipped: the raw extract is not kept
             except Deferred as ex:
-                keep_raw = keep_raw or "during the OSM clip" in str(ex)
                 for cid in cids:
                     self.wait(cid, "osm", str(ex))
                 if "deadline" in str(ex):
@@ -1671,13 +1676,20 @@ class Job:
             except Exception as ex:  # noqa: BLE001
                 for cid in cids:
                     self.fail(cid, "osm", ex)
-            finally:
-                if not keep_raw:
-                    remove_quietly(raw)      # a raw extract never outlives its clip (or a failure)
-        # transient files no plan needs any more: extracts of no pending city, parts idle for a week, raw extracts
-        # kept for a cut clip for more than a day
+        # transient files no unfinished city needs any more: extracts of no such city, parts idle for a week, raw
+        # extracts older than a day that this run did not use. An unfinished city is a pending one (every candidate
+        # extract, even when its planning failed in this run: a 429 on a HEAD must not cost a half-downloaded
+        # extract) or one whose last attempt failed (waiting for its retry, its raw extract kept).
         if os.path.isdir(DL_DIR):
-            active = tuple(safe_name(f) + "--" for f in by_extract)
+            protect = set(by_extract)
+            for c in self.cities:
+                cid = c["id"]
+                if cid in cand_ids:
+                    protect.update(cand_ids[cid])
+                elif self.manifests[cid].entry("osm").get("status") not in ("done", "absent"):
+                    clip = self.manifests[cid].clip
+                    protect.update(f["id"] for f in candidate_extracts(feats, clip, bbox_points(clip)))
+            active = tuple(safe_name(f) + "--" for f in protect)
             for name in os.listdir(DL_DIR):
                 path = os.path.join(DL_DIR, name)
                 age = time.time() - os.path.getmtime(path)

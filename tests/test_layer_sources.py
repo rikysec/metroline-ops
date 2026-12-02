@@ -634,9 +634,143 @@ def test_osm_run_covers_a_city_with_two_extracts_merges_and_cleans_up(ls, server
 
 
 # ---------------------------------------------------------------------------------------------- interruptions and failures
-# These run without pyosmium and rasterio: the raster reader is a stand-in, the HTTP answers are real (local).
+# These run without pyosmium and rasterio: the clip and the raster reader are stand-ins, the downloads are real (local).
+CITY = {"id": "solocity", "name": "Solo", "bbox": [45.0, 9.0, 45.1, 9.1]}
 GDAL_MISSING = ("'/vsicurl/{url}' does not exist in the file system, and is not recognized as a supported dataset "
                 "name.")      # what GDAL says for ANY failed open over /vsicurl: 404, but also timeouts, 403, 5xx
+
+
+def osm_server(ls, server, monkeypatch, extracts):
+    """Geofabrik on 127.0.0.1: `extracts` = {id: (data, geometry)}; returns {id: (dated path, raw path in _dl)}."""
+    feats, out = [], {}
+    for rid, (data, geom) in extracts.items():
+        dated = f"/{rid}/{rid}-261201.osm.pbf"
+        server.redirects[f"/{rid}/{rid}-latest.osm.pbf"] = server.url + dated
+        server.files[dated] = data
+        server.files[dated + ".md5"] = f"{hashlib.md5(data).hexdigest()}  {rid}-261201.osm.pbf\n".encode()
+        feats.append({"type": "Feature", "properties": {"id": rid, "urls": {"pbf": f"{server.url}/{rid}/{rid}-latest.osm.pbf"}},
+                      "geometry": geom})
+        out[rid] = (dated, os.path.join(ls.DL_DIR, f"{rid}--{rid}-261201.osm.pbf"))
+    server.files["/index-v1.json"] = json.dumps({"type": "FeatureCollection", "features": feats}).encode()
+    monkeypatch.setattr(ls, "GEOFABRIK", server.url + "/")
+    monkeypatch.setattr(ls, "INDEX_URL", server.url + "/index-v1.json")
+    monkeypatch.setattr(ls, "osm_libs", lambda: True)
+    return out
+
+
+def fake_clip(raw, targets, deadline=None):
+    for t in targets:
+        with open(t["out"], "wb") as f:
+            f.write(b"clip of " + os.path.basename(raw).encode())
+    return {t["id"]: {"nodes": 1, "ways": 0, "relations": 0} for t in targets}
+
+
+def gets(server, path):
+    return sum(1 for m, p, _, _ in server.log if m == "GET" and p == path)
+
+
+def osm_entry(ls, cid=CITY["id"]):
+    return json.load(open(os.path.join(ls.ROOT, cid, "sources.json")))["sources"]["osm"]
+
+
+def run_osm_job(ls, cities, **kw):
+    lim = limits(ls, **kw)
+    job = ls.Job(cities, ["osm"], lim, ls.Http(lim), refresh_days=90, margin_km=0)
+    job.run()
+    return job
+
+
+def test_osm_raw_survives_a_sigterm_during_the_clip(ls, server, monkeypatch):
+    import signal
+    data = payload(300_000)
+    (dated, raw), = osm_server(ls, server, monkeypatch, {"solo": (data, square(8.5, 44.5, 9.5, 45.5))}).values()
+
+    def killed(*a, **k):                          # the guard's sentinel (or a deploy restart) stops the clip
+        ls._on_term(signal.SIGTERM, None)
+    monkeypatch.setattr(ls, "clip_osm", killed)
+    with pytest.raises(SystemExit):
+        run_osm_job(ls, [CITY])
+    assert os.path.getsize(raw) == len(data)       # the verified raw stays for the next run
+    assert gets(server, dated) == 1
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    run_osm_job(ls, [CITY])
+    assert osm_entry(ls)["status"] == "done" and gets(server, dated) == 1      # reused, not downloaded again
+    assert os.listdir(ls.DL_DIR) == []                                         # deleted once clipped
+
+
+def test_osm_kept_raw_survives_a_busy_md5_and_a_deadline(ls, server, monkeypatch):
+    data = payload(300_000)
+    (dated, raw), = osm_server(ls, server, monkeypatch, {"solo": (data, square(8.5, 44.5, 9.5, 45.5))}).values()
+    os.makedirs(ls.DL_DIR)
+    with open(raw, "wb") as f:                     # a raw kept by a clip cut at the deadline in an earlier run
+        f.write(data)
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    server.busy_next[dated + ".md5"] = 5           # the .md5 answers 429 through every retry
+    run_osm_job(ls, [CITY])
+    assert osm_entry(ls)["status"] == "error" and os.path.getsize(raw) == len(data)
+    monkeypatch.setattr(ls, "ERROR_RETRY_S", 0)    # retried at once from here on
+
+    lim = limits(ls)
+    job = ls.Job([CITY], ["osm"], lim, ls.Http(lim), refresh_days=90, margin_km=0)
+
+    def late(what):                                # the deadline passes before the kept raw is reused
+        raise ls.Deferred(f"{what}: deadline reached (resumes next run)")
+    job.lim.check_time = late
+    job.run()
+    assert osm_entry(ls)["status"] == "waiting" and os.path.getsize(raw) == len(data)
+    run_osm_job(ls, [CITY])
+    assert osm_entry(ls)["status"] == "done" and gets(server, dated) == 0    # never downloaded
+    assert os.listdir(ls.DL_DIR) == []
+
+
+def test_osm_failed_clip_keeps_the_raw_and_backs_off(ls, server, monkeypatch):
+    data, other = payload(300_000), payload(200_000)
+    paths = osm_server(ls, server, monkeypatch, {"solo": (data, square(8.5, 44.5, 9.5, 45.5)),
+                                                 "far": (other, square(10.5, 47.5, 11.5, 48.5))})
+    dated, raw = paths["solo"]
+    far_city = {"id": "farcity", "name": "Far", "bbox": [48.0, 11.0, 48.1, 11.1]}
+
+    def oom(raw_path, targets, deadline=None):     # e.g. the clip runs out of memory on the shared host
+        if "solo" in raw_path:
+            raise MemoryError()
+        return fake_clip(raw_path, targets)
+    monkeypatch.setattr(ls, "clip_osm", oom)
+    run_osm_job(ls, [CITY])
+    e = osm_entry(ls)
+    assert e["status"] == "error" and e["failures"] == 1 and "MemoryError" in e["error"]
+    assert os.path.getsize(raw) == len(data)
+    # another city's run, while this one waits for its retry: its raw is not cleaned up as an orphan
+    run_osm_job(ls, [CITY, far_city])
+    assert osm_entry(ls, "farcity")["status"] == "done" and osm_entry(ls)["status"] == "error"
+    assert os.listdir(ls.DL_DIR) == [os.path.basename(raw)] and gets(server, dated) == 1
+    # the retry clips the kept raw: no second download
+    monkeypatch.setattr(ls, "ERROR_RETRY_S", 0)
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    run_osm_job(ls, [CITY, far_city])
+    e = osm_entry(ls)
+    assert e["status"] == "done" and "failures" not in e and gets(server, dated) == 1
+    assert os.listdir(ls.DL_DIR) == []
+
+
+def test_osm_planning_failure_keeps_the_partial_download(ls, server, monkeypatch):
+    data = payload(300_000)
+    (dated, raw), = osm_server(ls, server, monkeypatch, {"solo": (data, square(8.5, 44.5, 9.5, 45.5))}).values()
+    os.makedirs(ls.DL_DIR)
+    with open(raw + ".part", "wb") as f:           # half of the extract, from an earlier run
+        f.write(data[:150_000])
+    ls.write_json_atomic(raw + ".part.json", {"url": server.url + dated, "size": len(data), "etag": None,
+                                              "started": ls.now_iso()})
+    orphan = os.path.join(ls.DL_DIR, "elsewhere--elsewhere-261201.osm.pbf.part")
+    with open(orphan, "wb") as f:                  # an extract no city needs any more
+        f.write(b"x")
+    server.busy_next[dated] = 5                    # Geofabrik answers 429 to every planning HEAD of this run
+    run_osm_job(ls, [CITY])
+    assert osm_entry(ls)["status"] == "waiting" and gets(server, dated) == 0
+    assert os.path.getsize(raw + ".part") == 150_000 and not os.path.exists(orphan)
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    run_osm_job(ls, [CITY])
+    assert osm_entry(ls)["status"] == "done"
+    assert [r for m, p, r, _ in server.log if m == "GET" and p == dated] == ["bytes=150000-"]   # resumed
 
 
 def run_window_job(ls, server, cid, names, reader):
