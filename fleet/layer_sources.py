@@ -28,13 +28,33 @@ they are clipped like the other rasters.
 
     python3 fleet/layer_sources.py [--only id,id] [--sources osm,ghsl,glo30,worldcover,vs30,gebco,pelletier]
                                    [--budget-minutes 45] [--budget-mb 2000] [--max-download-mb 1024]
-                                   [--refresh-days 90] [--cities fleet/cities.pinned.json] [--plan]
+                                   [--net-cap-24h-mb 8000] [--refresh-days 90] [--cities fleet/cities.pinned.json]
+                                   [--fleet [--max-active 12] [--kept-cap-mb 8000]] [--plan]
 
-Limits (all per run): a download starts only if the free disk stays above the guard's start threshold (jobs.json
-"guard", default 38 GB) plus twice the file size; no single download may exceed --max-download-mb; downloads stream
-to <name>.part and resume with HTTP Range; network use stops at --budget-mb (remote window reads are charged with an
-upper bound: whole internal blocks, uncompressed) and at the deadline; 429/5xx answers back off (Retry-After
-honoured); the User-Agent names the project, nobody's address. SIGTERM (the guard's sentinel) ends the run cleanly:
+FLEET (--fleet): the cities come from a queue instead of one list: the 8 pinned cities (--cities), then the validation
+cities of the cost and ridership models (fleet/layer_priority.json), then fleet/cities_top1000.json by rank. A city is
+COVERED when every source this job can fetch (all but Pelletier) is clipped, recorded in its sources.json and present
+with its recorded size (sha256 checked when it becomes covered, and again in rotation). Each run works on the pinned
+cities and on at most --max-active cities not covered yet (those whose OpenStreetMap is already clipped first, then
+queue order). The kept clipped sources (every <city>/ folder) stay under --kept-cap-mb: the queue is admitted only as
+far as the bytes kept plus the expected size of every admitted unfinished city (the measured average of the covered
+cities) fit the cap; when the next city does not fit, no new city is started and the status says so. Batches: a
+Geofabrik extract is downloaded once and clipped, a few cities per pass over the same file, for every admitted city it
+covers entirely (the raw file is deleted when none is left; a raw waiting for its clip is clipped first in the next
+run and no other extract is downloaded meanwhile); a GHSL tile is clipped for every admitted city it touches. A city
+whose cheapest cover needs an extract above --max-download-mb (or that no extract covers) is DEFERRED, with the
+reason, and planned again after 30 days or when the cap grows. Refresh: OpenStreetMap of the pinned cities every
+--refresh-days; the other covered cities are not refreshed until the layers are baked (their dates are recorded).
+The coverage manifest is <state>/layer_src/coverage.json (per city: covered / pending / deferred and why, bytes kept,
+dates, extracts used); the run summary carries the counts, which the agent publishes (counts only).
+
+Limits: a download starts only if the free disk stays above the guard's start threshold (jobs.json "guard", default
+38 GB) plus twice the file size; no single download may exceed --max-download-mb; downloads stream to <name>.part and
+resume with HTTP Range; network use stops at --budget-mb per run and at --net-cap-24h-mb over the last 24 hours
+(<state>/layer_src/_net.json; remote window reads are charged with an upper bound: whole internal blocks,
+uncompressed) and at the deadline; in --fleet an extract download may advance across runs (it resumes from its .part);
+429/5xx answers back off (Retry-After honoured); the User-Agent names the project, nobody's address. SIGTERM (the
+guard's sentinel) ends the run cleanly:
 manifests are written, and .part files and verified raw extracts stay for the next run (a raw extract is deleted
 once clipped, or when it fails its size/md5 check; one that waits is reused within a day). A source that fails is
 retried after 6 h, then 24 h, then every 72 h while it keeps failing. A window tile is recorded as absent only when
@@ -85,8 +105,13 @@ TILE_DIR = os.path.join(ROOT, "_tiles")       # GHSL tile zips while a pending c
 INDEX_DIR = os.path.join(ROOT, "_index")      # Geofabrik index (a week)
 OWNER_DIR = os.path.join(ROOT, "_owner")      # files only the owner can fetch (Pelletier)
 CATALOGUE = os.path.join(ROOT, "sources.json")
+COVERAGE_FILE = os.path.join(ROOT, "coverage.json")       # --fleet: the coverage manifest (private)
+NET_LEDGER = os.path.join(ROOT, "_net.json")               # network bytes of the last 24 hours (rolling cap)
+SIZES_FILE = os.path.join(INDEX_DIR, "extract-sizes.json")  # extract sizes resolved by HEAD (a week)
 SUMMARY_FILE = os.path.join(STATE, "layer_sources_summary.json")
 LOCK_FILE = os.path.join(ROOT, ".lock")
+FLEET_TOP = os.path.join(HERE, "cities_top1000.json")
+FLEET_PRIORITY = os.path.join(HERE, "layer_priority.json")
 
 SCHEMA = 1
 UA = "MetrolineLayerSources/1.0 (+https://metroline.app)"
@@ -107,6 +132,18 @@ WINDOW_HEADER_BYTES = 64 * 1024      # charged per remote raster opened (headers
 CLIP_RESERVE_S = 8 * 60              # an OSM clip is not started with less than this left (it would be cut) ...
 CLIP_S_PER_MB = 2.0                  # ... or than 2 s per MB of extract (measured 0.6 s/MB on Apple silicon, Intel at
                                      # background priority assumed 3x slower)
+SIZES_MAX_AGE_S = 7 * 86400          # an extract size learnt by HEAD is reused this long for planning
+NET_WINDOW_S = 86400                 # the rolling network cap counts this far back ...
+NET_FLUSH_BYTES = 64 * MB            # ... from entries written every this many bytes (a killed run loses less)
+PARTIAL_MIN_BYTES = 128 * MB         # --fleet: an extract download may advance by this much at least, then resume
+DEFAULT_CITY_BYTES = 40 * MB         # --fleet: kept bytes expected per city until enough covered cities measure it
+MEASURED_MIN_CITIES = 5
+CLIP_MAX_TARGETS = 8                 # cities clipped in one pass over an extract ...
+CLIP_MAX_NODE_IDS = 50_000_000       # ... holding at most this many node ids of their boxes (400 MB): the last ones
+                                     # are postponed to another pass over the same file
+CLIP_MAX_ATTEMPTS = 5                # clip passes over one raw extract that did not end, before it is given up
+DEFER_RECHECK_S = 30 * 86400         # a deferred city is planned again after this long, or when the cap grows
+VERIFY_BYTES_PER_RUN = 512 * MB      # --fleet: sha256 re-check of the covered cities verified longest ago
 
 JRC = "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL"
 DEM_URL = ("https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_{lat}_00_{lon}_00_DEM/"
@@ -242,6 +279,7 @@ SOURCES = {
     },
 }
 GROUPS = ("vs30", "gebco", "glo30", "worldcover", "pelletier", "ghsl", "osm")   # cheapest first
+COVERAGE_SOURCES = tuple(sid for sid, s in SOURCES.items() if s["method"] != "owner")   # what "covered" needs
 FILE_PREFIX = {"glo30_dem": "glo30_dem", "glo30_wbm": "glo30_wbm", "worldcover": "worldcover", "vs30": "vs30",
                "gebco": "gebco", "pelletier": "pelletier", "ghsl_built_s_2020": "ghsl_built_s_2020",
                "ghsl_built_s_1975": "ghsl_built_s_1975", "ghsl_built_h": "ghsl_built_h"}
@@ -362,11 +400,38 @@ def geometry_contains(geom, x, y):
     return False
 
 
-def plan_cover(candidates, points, sizes, cap_bytes):
+def box_inside(geom, box, step_km=POINT_STEP_KM):
+    """The polygon (GeoJSON Polygon / MultiPolygon) contains the whole box: no vertex of any of its rings (outer or
+    hole) lies inside the box, and every planning point on the box's edges is inside the polygon. A border or an
+    enclave crossing the box fails one of the two (as finely as the planning points see it)."""
+    if not isinstance(geom, dict):
+        return False
+    s, w, n, e = box
+    polys = [geom.get("coordinates") or []] if geom.get("type") == "Polygon" else (geom.get("coordinates") or [])
+    for poly in polys:
+        for ring in poly:
+            for x, y in ring:
+                if s < y < n and w < x < e:
+                    return False
+    pts = bbox_points(box, step_km)
+    xs, ys = sorted({x for x, _ in pts}), sorted({y for _, y in pts})
+    edge = [(x, y) for x, y in pts if x in (xs[0], xs[-1]) or y in (ys[0], ys[-1])]
+    return all(geometry_contains(geom, x, y) for x, y in edge)
+
+
+def plan_cover(candidates, points, sizes, cap_bytes, costs=None):
     """Cheapest set of extracts covering every point. `candidates`: [{'id', 'geometry', ...}], `sizes`: id -> bytes
     (None = unknown, never chosen). Either the smallest single extract that covers everything, or a greedy cover by
-    bytes per newly covered point, whichever downloads less; no file above `cap_bytes`.
-    Returns {'ids': [...], 'bytes': total} or {'ids': None, 'reason': ...}."""
+    bytes per newly covered point, whichever downloads less; no file above `cap_bytes`. `costs` (id -> bytes still to
+    download) makes an extract already downloaded, or partly, cheaper than its size.
+    Returns {'ids': [...], 'bytes': total size} or {'ids': None, 'reason': ...}."""
+    if costs:
+        eff = {cid: (max(1, min(sz, costs[cid])) if isinstance(sz, int) and 0 < sz <= cap_bytes
+                     and isinstance(costs.get(cid), int) else sz) for cid, sz in sizes.items()}
+        plan = plan_cover(candidates, points, eff, cap_bytes)
+        if plan["ids"] is not None:
+            plan["bytes"] = sum(sizes[c] for c in plan["ids"])
+        return plan
     cover = {}
     for c in candidates:
         idx = frozenset(i for i, (x, y) in enumerate(points) if geometry_contains(c.get("geometry"), x, y))
@@ -481,12 +546,46 @@ def ghsl_tiles_for_bbox(tiles, bbox):
 
 
 # ---------------------------------------------------------------------------------------------- run limits
+class NetLedger:
+    """Network bytes charged over the last 24 hours, across runs (<root>/_net.json): the rolling cap. Charges are
+    written every NET_FLUSH_BYTES and at the end of the run, so a run killed outright loses at most that much."""
+
+    def __init__(self, path, cap_bytes, clock=time.time):
+        self.path, self.cap, self.clock = path, int(cap_bytes), clock
+        doc = read_json(path, {})
+        now = clock()
+        rows = doc.get("entries") if isinstance(doc, dict) else None
+        self.entries = [e for e in rows if isinstance(e, dict) and isinstance(e.get("t"), (int, float))
+                        and isinstance(e.get("bytes"), int) and now - NET_WINDOW_S < e["t"] <= now + 60] \
+            if isinstance(rows, list) else []
+        self.before = sum(e["bytes"] for e in self.entries)     # used in the 24 hours before this run
+        self.pending = 0
+
+    def left(self):
+        return self.cap - self.before
+
+    def charge(self, n):
+        self.pending += int(n)
+        if self.pending >= NET_FLUSH_BYTES:
+            self.flush()
+
+    def flush(self):
+        if self.pending <= 0:
+            return
+        self.entries.append({"t": round(self.clock(), 1), "bytes": self.pending})
+        self.pending = 0
+        try:
+            write_json_atomic(self.path, {"capBytes": self.cap, "entries": self.entries})
+        except OSError:
+            pass
+
+
 class Limits:
-    """Network budget (bytes), deadline, single-download cap and the disk gate of one run. `free_bytes`, `clock` and
-    `sleep` are injectable for tests."""
+    """Network budget (bytes), deadline, single-download cap and the disk gate of one run; with a NetLedger, also the
+    rolling 24-hour cap. `free_bytes`, `clock` and `sleep` are injectable for tests."""
 
     def __init__(self, budget_bytes, deadline, cap_bytes, th, free_bytes=None, clock=time.time, sleep=time.sleep,
-                 disk_path=None):
+                 disk_path=None, ledger=None):
         self.budget = int(budget_bytes)
         self.used = 0
         self.deadline = deadline
@@ -496,15 +595,31 @@ class Limits:
         self.free_bytes = free_bytes or (lambda: shutil.disk_usage(guard.existing_ancestor(path)).free)
         self.clock = clock
         self.sleep = sleep
+        self.ledger = ledger
 
     def left(self):
-        return self.budget - self.used
+        left = self.budget - self.used
+        if self.ledger is not None:
+            left = min(left, self.ledger.left() - self.used)
+        return left
+
+    def day_capped(self):
+        """True when the 24-hour cap, not this run's budget, is what limits the network now."""
+        return self.ledger is not None and self.ledger.left() < self.budget
+
+    def budget_note(self):
+        if not self.day_capped():
+            return ""
+        return (f" (24-hour network cap: {(self.ledger.before + self.used) / 1e9:.2f} of {self.ledger.cap / 1e9:g} GB "
+                "used in the last 24 hours)")
 
     def time_left(self):
         return self.deadline - self.clock()
 
     def charge(self, n):
         self.used += int(n)
+        if self.ledger is not None:
+            self.ledger.charge(n)
 
     def check_time(self, what):
         if self.time_left() <= 0:
@@ -595,7 +710,7 @@ class Http:
     def get_small(self, url, max_bytes):
         """The body of a small file (index, .md5), charged to the budget; larger than `max_bytes` = SourceError."""
         if self.limits.left() < min(max_bytes, 1 * MB):
-            raise Deferred("network budget of this run spent")
+            raise Deferred("network budget of this run spent" + self.limits.budget_note())
 
         def go():
             with self.open(url, timeout=120) as r:
@@ -624,11 +739,12 @@ def _head_info(status, headers, url):
             "location": headers.get("Location") if headers else None, "url": url}
 
 
-def download(http, url, dest, size, md5=None, validate=None):
+def download(http, url, dest, size, md5=None, validate=None, partial_ok=False):
     """Resumable download of `url` (announced `size` bytes) into `dest`: streamed to dest + '.part' (resumed with
     Range/If-Range), checked against `size`, `md5` (when given) and `validate(path)` (e.g. a zip test), then renamed.
     Returns {'url', 'bytes', 'sha256', 'md5', 'downloadedNow'}. Raises Deferred (cap, budget, disk, deadline: the part
-    stays) or SourceError (wrong data: the part is removed)."""
+    stays) or SourceError (wrong data: the part is removed). `partial_ok`: start even when the network left does not
+    cover the whole file (at least PARTIAL_MIN_BYTES): the part grows now and resumes in a later run."""
     lim = http.limits
     part, meta = dest + ".part", dest + ".part.json"
     if not isinstance(size, int) or size <= 0:
@@ -652,9 +768,9 @@ def download(http, url, dest, size, md5=None, validate=None):
     if have and (pm.get("url") != url or pm.get("size") != size or have > size):
         remove_quietly(part)
         have = 0
-    if size - have > lim.left():
+    if size - have > lim.left() and not (partial_ok and lim.left() >= PARTIAL_MIN_BYTES):
         raise Deferred(f"{os.path.basename(dest)}: {(size - have) / MB:.0f} MB to go, {max(0, lim.left()) / MB:.0f} MB "
-                       "of network budget left in this run")
+                       "of network budget left in this run" + lim.budget_note())
     ok, why = lim.disk_gate(size)
     if not ok:
         raise Deferred(f"{os.path.basename(dest)}: {why}")
@@ -709,7 +825,7 @@ def download(http, url, dest, size, md5=None, validate=None):
                     lim.charge(len(chunk))
                     if lim.left() < 0:
                         raise Deferred(f"{os.path.basename(dest)}: network budget of this run spent after "
-                                       f"{written / MB:.0f} of {size / MB:.0f} MB (resumes next run)")
+                                       f"{written / MB:.0f} of {size / MB:.0f} MB (resumes next run)" + lim.budget_note())
                     if written > size:
                         raise SourceError(f"{url}: more than the {size} bytes announced")
                     if written - have >= next_check:
@@ -1003,14 +1119,16 @@ def _in_sorted(arr, x):
     return i < len(arr) and arr[i] == x
 
 
-def clip_osm(raw, targets, deadline=None):
+def clip_osm(raw, targets, deadline=None, max_ids=CLIP_MAX_NODE_IDS):
     """Clip one OSM extract (PBF sorted by type then id, as Geofabrik publishes them) to several boxes in five
     streaming passes, without node-location indexes: memory is a few sorted int64 arrays per box (no dense id
-    bitmaps, which would need ~1.7 GB for the node id space). `targets`: [{'id', 'bbox' [s, w, n, e], 'out'}].
-    Kept: tagged nodes inside the box (want_node); ways with kept tags touching the box (want_way) with ALL their
-    nodes; multipolygons of kept areas touching the box, completed with all member ways and nodes; rail route
-    relations, stop areas, bridges and tunnels touching the box, with their members inside the box only.
-    Returns {target id: counts}."""
+    bitmaps, which would need ~1.7 GB for the node id space). `targets`: [{'id', 'bbox' [s, w, n, e], 'out'}], the
+    most wanted first. Kept: tagged nodes inside the box (want_node); ways with kept tags touching the box (want_way)
+    with ALL their nodes; multipolygons of kept areas touching the box, completed with all member ways and nodes; rail
+    route relations, stop areas, bridges and tunnels touching the box, with their members inside the box only.
+    The node ids inside the boxes are what costs memory: when the targets of this pass hold more than `max_ids`, the
+    last ones are dropped from the pass (postponed: the caller clips them in another pass over the same file); the
+    first target always stays. Returns {target id: counts} for the targets clipped (a postponed one is absent)."""
     import numpy as np
     import osmium
 
@@ -1019,9 +1137,11 @@ def clip_osm(raw, targets, deadline=None):
             raise Deferred("deadline during the OSM clip (the raw extract stays for the next run)")
 
     boxes = [tuple(float(v) for v in t["bbox"]) for t in targets]
-    T = range(len(targets))
-    inbox = [array("q") for _ in T]
-    tagged = [array("q") for _ in T]
+    T = list(range(len(targets)))              # the targets still in this pass, most wanted first
+    us, uw = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    un, ue = max(b[2] for b in boxes), max(b[3] for b in boxes)
+    inbox = [array("q") for _ in boxes]
+    tagged = [array("q") for _ in boxes]
     last, k = -1, 0
     # pass 1 — nodes: ids inside each box, kept tagged nodes
     for nd in osmium.FileProcessor(raw, osmium.osm.NODE):
@@ -1031,18 +1151,25 @@ def clip_osm(raw, targets, deadline=None):
         k += 1
         if not k & 0xFFFFF:
             tick()
+            while len(T) > 1 and sum(len(inbox[i]) for i in T) > max_ids:
+                i = T.pop()                    # postponed: another pass over the same file
+                inbox[i], tagged[i] = array("q"), array("q")
         loc = nd.location
         if not loc.valid():
             continue
         lat, lon = loc.lat, loc.lon
+        if lat < us or lat > un or lon < uw or lon > ue:
+            continue
         for i in T:
             s, w, n, e = boxes[i]
             if s <= lat <= n and w <= lon <= e:
                 inbox[i].append(nd.id)
                 if len(nd.tags) and want_node(nd.tags):
                     tagged[i].append(nd.id)
-    inbox_np = [np.frombuffer(a, dtype=np.int64) for a in inbox]     # already sorted (checked above)
-    inbox_arr = inbox
+    while len(T) > 1 and sum(len(inbox[i]) for i in T) > max_ids:
+        i = T.pop()
+        inbox[i], tagged[i] = array("q"), array("q")
+    inbox_np = {i: np.frombuffer(inbox[i], dtype=np.int64) for i in T}     # already sorted (checked above)
     # pass 2 — relations: candidates and their members
     rels = []                      # (id, kind, way members, node members)
     for rel in osmium.FileProcessor(raw, osmium.osm.RELATION):
@@ -1057,9 +1184,9 @@ def clip_osm(raw, targets, deadline=None):
     tick()
     member_ways = _as_array(_sorted_unique(array("q", (w for _, kind, ws, _ in rels if kind == "area" for w in ws))))
     # pass 3 — ways: kept-tag ways touching a box (with all their nodes), area members touching a box
-    keep_ways = [array("q") for _ in T]
-    needed = [array("q") for _ in T]
-    touching_members = [array("q") for _ in T]
+    keep_ways = {i: array("q") for i in T}
+    needed = {i: array("q") for i in T}
+    touching_members = {i: array("q") for i in T}
     k = 0
     for way in osmium.FileProcessor(raw, osmium.osm.WAY):
         k += 1
@@ -1079,8 +1206,8 @@ def clip_osm(raw, targets, deadline=None):
                 if member:
                     touching_members[i].append(way.id)
     # relations per box
-    keep_rels = [array("q") for _ in T]
-    complete = [array("q") for _ in T]
+    keep_rels = {i: array("q") for i in T}
+    complete = {i: array("q") for i in T}
     for i in T:
         kw = _as_array(_sorted_unique(keep_ways[i]))
         tm = _as_array(_sorted_unique(touching_members[i]))
@@ -1089,32 +1216,44 @@ def clip_osm(raw, targets, deadline=None):
                 if any(_in_sorted(tm, w) for w in ways):
                     keep_rels[i].append(rid)
                     complete[i].extend(ways)
-            elif any(_in_sorted(kw, w) for w in ways) or any(_in_sorted(inbox_arr[i], nd) for nd in nodes):
+            elif any(_in_sorted(kw, w) for w in ways) or any(_in_sorted(inbox[i], nd) for nd in nodes):
                 keep_rels[i].append(rid)
+    del inbox_np, rels, touching_members
+    for i in T:                    # the box node sets are not needed any more: free the largest arrays first
+        inbox[i] = array("q")
     # pass 4 — the member ways of the kept areas, with their nodes
-    complete_sorted = [_as_array(_sorted_unique(c)) for c in complete]
-    if any(len(c) for c in complete_sorted):
+    complete_sorted = {i: _as_array(_sorted_unique(complete[i])) for i in T}
+    complete_any = _as_array(_sorted_unique(array("q", (w for i in T for w in complete_sorted[i]))))
+    if len(complete_any):
         k = 0
         for way in osmium.FileProcessor(raw, osmium.osm.WAY):
             k += 1
             if not k & 0x3FFFF:
                 tick()
+            if not _in_sorted(complete_any, way.id):
+                continue
             for i in T:
                 if _in_sorted(complete_sorted[i], way.id):
                     keep_ways[i].append(way.id)
                     needed[i].extend(r.ref for r in way.nodes)
-    # pass 5 — write
-    want = []
+    # pass 5 — write: one cursor over the union of the kept ids, then the targets that keep the object
+    want = {}
     for i in T:
         nodes = np.union1d(_sorted_unique(needed[i]), _sorted_unique(tagged[i]))
-        want.append({"n": _as_array(nodes), "w": _as_array(_sorted_unique(keep_ways[i])),
-                     "r": _as_array(_sorted_unique(keep_rels[i]))})
-    cursors = [{"n": 0, "w": 0, "r": 0} for _ in T]
-    counts = [{"n": 0, "w": 0, "r": 0} for _ in T]
-    tmps = [t["out"] + ".tmp.osm.pbf" for t in targets]
-    for p in tmps:
+        needed[i] = tagged[i] = None
+        want[i] = {"n": _as_array(nodes), "w": _as_array(_sorted_unique(keep_ways[i])),
+                   "r": _as_array(_sorted_unique(keep_rels[i]))}
+    if len(T) == 1:
+        union = want[T[0]]
+    else:
+        union = {typ: _as_array(np.unique(np.concatenate([np.frombuffer(want[i][typ], dtype=np.int64) for i in T])))
+                 for typ in ("n", "w", "r")}
+    cursor = {"n": 0, "w": 0, "r": 0}
+    counts = {i: {"n": 0, "w": 0, "r": 0} for i in T}
+    tmps = {i: targets[i]["out"] + ".tmp.osm.pbf" for i in T}
+    for p in tmps.values():
         remove_quietly(p)
-    writers = [osmium.SimpleWriter(p, overwrite=True) for p in tmps]
+    writers = {i: osmium.SimpleWriter(tmps[i], overwrite=True) for i in T}
     try:
         k = 0
         for obj in osmium.FileProcessor(raw):
@@ -1122,23 +1261,23 @@ def clip_osm(raw, targets, deadline=None):
             if not k & 0xFFFFF:
                 tick()
             typ, oid = obj.type_str(), obj.id
-            for i in T:
-                arr, cur = want[i][typ], cursors[i]
-                j = cur[typ]
-                n_arr = len(arr)
-                while j < n_arr and arr[j] < oid:
-                    j += 1
-                cur[typ] = j
-                if j < n_arr and arr[j] == oid:
-                    writers[i].add(obj)
-                    counts[i][typ] += 1
+            arr = union[typ]
+            j, n_arr = cursor[typ], len(arr)
+            while j < n_arr and arr[j] < oid:
+                j += 1
+            cursor[typ] = j
+            if j < n_arr and arr[j] == oid:
+                for i in T:
+                    if _in_sorted(want[i][typ], oid):
+                        writers[i].add(obj)
+                        counts[i][typ] += 1
     finally:
-        for wr in writers:
+        for wr in writers.values():
             wr.close()
     out = {}
-    for i, t in enumerate(targets):
-        os.replace(tmps[i], t["out"])
-        out[t["id"]] = {"nodes": counts[i]["n"], "ways": counts[i]["w"], "relations": counts[i]["r"]}
+    for i in T:
+        os.replace(tmps[i], targets[i]["out"])
+        out[targets[i]["id"]] = {"nodes": counts[i]["n"], "ways": counts[i]["w"], "relations": counts[i]["r"]}
     return out
 
 
@@ -1266,9 +1405,137 @@ def parse_md5(text, filename):
     return m.group(1).lower()
 
 
+def raw_prefix(fid):
+    return safe_name(fid) + "--"
+
+
+def downloaded_bytes(fid):
+    """Bytes of the extract `fid` already in _dl (a finished raw or a .part): what a plan need not download again."""
+    try:
+        names = os.listdir(DL_DIR)
+    except FileNotFoundError:
+        return 0
+    have = 0
+    for n in names:
+        if n.startswith(raw_prefix(fid)) and (n.endswith(".osm.pbf") or n.endswith(".osm.pbf.part")):
+            try:
+                have = max(have, os.path.getsize(os.path.join(DL_DIR, n)))
+            except OSError:
+                pass
+    return have
+
+
+class Extracts:
+    """The Geofabrik index (a week in cache) and the size of every extract a plan looks at (HEAD of its dated file,
+    reused for a week from _index/extract-sizes.json): planning many cities costs no request once the sizes are
+    known. Right before a download the extract is resolved again (the dated file and its exact size)."""
+
+    def __init__(self, http):
+        self.http = http
+        self.feats = None
+        self.by_id = {}
+        self.fresh = {}                # fid -> resolve_extract() of this run
+        doc = read_json(SIZES_FILE, {})
+        self.cache = doc.get("extracts", {}) if isinstance(doc, dict) and isinstance(doc.get("extracts"), dict) else {}
+        self.dirty = False
+
+    def load(self):
+        if self.feats is None:
+            self.feats = geofabrik_index(self.http)
+            self.by_id = {f["id"]: f for f in self.feats}
+        return self.feats
+
+    def resolve(self, fid):
+        if fid not in self.fresh:
+            info = resolve_extract(self.http, self.by_id[fid]["pbf"])
+            self.fresh[fid] = info
+            self.cache[fid] = {"bytes": info["bytes"], "url": info["url"], "date": info["date"], "at": round(time.time())}
+            self.dirty = True
+        return self.fresh[fid]
+
+    def info(self, fid):
+        """What is known of `fid` without asking: this run's resolution, else the cached one."""
+        return self.fresh.get(fid) or self.cache.get(fid) or {}
+
+    def size(self, fid):
+        c = self.cache.get(fid)
+        if fid not in self.fresh and isinstance(c, dict) and isinstance(c.get("bytes"), int) and \
+                time.time() - (c.get("at") or 0) < SIZES_MAX_AGE_S:
+            return c["bytes"]
+        try:
+            return self.resolve(fid)["bytes"]
+        except Deferred:
+            raise
+        except Exception as ex:  # noqa: BLE001 — an extract that cannot be resolved is not chosen (not cached)
+            print(f"  Geofabrik {fid}: {ex}", flush=True)
+            return None
+
+    def plan(self, clip, cap, cands=None):
+        """plan_cover() for a box: the candidates (computed unless given), their sizes, an extract already (partly)
+        downloaded counted for what is left of it. Returns the plan with 'candidates' {id: bytes}."""
+        pts = bbox_points(clip)
+        cands = candidate_extracts(self.feats, clip, pts) if cands is None else cands
+        sizes = {f["id"]: self.size(f["id"]) for f in cands}
+        costs = {fid: sz - downloaded_bytes(fid) for fid, sz in sizes.items() if isinstance(sz, int)}
+        plan = plan_cover(cands, pts, sizes, cap, costs)
+        plan["candidates"] = sizes
+        return plan
+
+    def covers(self, fid, clip):
+        """The extract's polygon contains the whole box (box_inside)."""
+        f = self.by_id.get(fid)
+        b = f and f.get("bbox")
+        if not b or clip[0] < b[0] or clip[1] < b[1] or clip[2] > b[2] or clip[3] > b[3]:
+            return False
+        return box_inside(f["geometry"], clip)
+
+    def kept_raws(self):
+        """{fid: raw path} of the finished raw extracts waiting in _dl (downloaded and verified, not clipped yet)."""
+        by_prefix = {raw_prefix(fid): fid for fid in self.by_id}
+        out = {}
+        try:
+            names = sorted(os.listdir(DL_DIR))
+        except FileNotFoundError:
+            return out
+        for n in names:
+            if not n.endswith(".osm.pbf"):
+                continue
+            fid = by_prefix.get(n.split("--", 1)[0] + "--") if "--" in n else None
+            if fid:
+                out[fid] = os.path.join(DL_DIR, n)
+        return out
+
+    def save(self):
+        if self.dirty:
+            try:
+                write_json_atomic(SIZES_FILE, {"extracts": self.cache})
+            except OSError:
+                pass
+            self.dirty = False
+
+
 # ---------------------------------------------------------------------------------------------- the run
+def version_of(sid, m):
+    """The version a source must have: OpenStreetMap's is the extract date it was clipped from (any)."""
+    if sid == "osm":
+        return m.entry("osm").get("sourceVersion") or SOURCES["osm"]["version"]
+    return SOURCES[sid]["version"]
+
+
+def source_due(m, sid, refresh_days, now=None):
+    return needs_run(m.entry(sid), version_of(sid, m), refresh_days, time.time() if now is None else now,
+                     m.files_intact(sid))[0]
+
+
+def source_complete(m, sid):
+    """Clipped (or absent: open sea), at the current version, every file there with its recorded size."""
+    e = m.entry(sid)
+    return e.get("status") in ("done", "absent") and e.get("sourceVersion") == version_of(sid, m) and \
+        m.files_intact(sid)
+
+
 class Job:
-    def __init__(self, cities, groups, limits, http, refresh_days, margin_km, plan_only=False):
+    def __init__(self, cities, groups, limits, http, refresh_days, margin_km, plan_only=False, fleet=None):
         self.cities = cities
         self.groups = groups
         self.lim = limits
@@ -1276,25 +1543,31 @@ class Job:
         self.refresh_days = refresh_days
         self.margin_km = margin_km
         self.plan_only = plan_only
-        self.manifests = {c["id"]: Manifest(c, margin_km=margin_km) for c in cities}
+        self.fleet = fleet
+        self.manifests = fleet.manifests if fleet is not None else \
+            {c["id"]: Manifest(c, margin_km=margin_km) for c in cities}
+        self.extracts = None
         self.notes = []
         self.waiting = {}
         self.plan = {}
         self.fetched_files = 0
+        self.touched = set()           # cities whose manifest this run wrote
 
     # bookkeeping ---------------------------------------------------------------------------------------------
     def due(self, cid, sid):
-        m = self.manifests[cid]
-        version = self.version_of(sid, m)
-        run, why = needs_run(m.entry(sid), version, self.refresh_days if sid == "osm" else 0, time.time(),
-                             m.files_intact(sid))
-        return run
+        refresh = self.refresh_days if sid == "osm" and (self.fleet is None or self.fleet.refreshes(cid)) else 0
+        return source_due(self.manifests[cid], sid, refresh)
 
     @staticmethod
     def version_of(sid, m):
-        if sid == "osm":
-            return m.entry("osm").get("sourceVersion") or SOURCES["osm"]["version"]
-        return SOURCES[sid]["version"]
+        return version_of(sid, m)
+
+    def co_clip_candidates(self, sid, exclude):
+        """--fleet: the admitted cities beyond this run's set that are due for `sid` (a downloaded extract or tile is
+        clipped for them too); nothing otherwise."""
+        if self.fleet is None or self.plan_only:
+            return []
+        return [c for c in self.fleet.horizon if c["id"] not in exclude and self.due(c["id"], sid)]
 
     def wait(self, cid, sid, reason):
         self.waiting.setdefault(reason[:160], []).append(f"{cid}/{sid}")
@@ -1306,6 +1579,7 @@ class Job:
             e.update({"status": "waiting", "reason": reason, "lastAttempt": now_iso()})
             m.set(sid, e)
             m.save()
+            self.touched.add(cid)
 
     def fail(self, cid, sid, ex):
         """Recorded as an error and retried later, with a longer wait after each consecutive failure (needs_run): a
@@ -1318,6 +1592,7 @@ class Job:
                   "failures": (n if isinstance(n, int) and n > 0 else 0) + 1})
         m.set(sid, e)
         m.save()
+        self.touched.add(cid)
         print(f"  ERROR {cid}/{sid}: {e['error']}", flush=True)
 
     def done(self, cid, sid, files, inputs, extra=None, status="done"):
@@ -1328,6 +1603,7 @@ class Job:
         e.update(extra or {})
         m.set(sid, e)
         m.save()
+        self.touched.add(cid)
         self.fetched_files += len(files)
 
     def charge_window(self, what):
@@ -1335,7 +1611,7 @@ class Job:
             est += WINDOW_HEADER_BYTES
             if est > self.lim.left():
                 raise Deferred(f"{what}: window of up to {est / MB:.1f} MB, {max(0, self.lim.left()) / MB:.1f} MB of "
-                               "network budget left")
+                               "network budget left" + self.lim.budget_note())
             ok, why = self.lim.disk_gate(est)
             if not ok:
                 raise Deferred(f"{what}: {why}")
@@ -1427,7 +1703,8 @@ class Job:
     def run_pelletier(self):
         folder = os.path.join(OWNER_DIR, "pelletier")
         files = sorted(f for f in os.listdir(folder) if f.lower().endswith(".tif")) if os.path.isdir(folder) else []
-        for c in self.cities:
+        # --fleet: once the owner's files are there they are clipped (locally) for every admitted city
+        for c in (self.fleet.horizon if self.fleet is not None and files and not self.plan_only else self.cities):
             cid = c["id"]
             if not self.due(cid, "pelletier"):
                 continue
@@ -1483,6 +1760,16 @@ class Job:
                 for c in pending:
                     self.wait(c["id"], sid, "numpy/rasterio not installed in this interpreter")
                 continue
+            # --fleet: a tile downloaded for this run's cities is clipped for every admitted city it touches as well
+            # (their other tiles wait for their own turn: a partial clip is kept)
+            co = set()
+            for c in self.co_clip_candidates(sid, {c["id"] for c in pending}):
+                tids = [t for t in ghsl_tiles_for_bbox(tiles, self.manifests[c["id"]].clip) if t in by_tile]
+                if tids:
+                    co.add(c["id"])
+                    pending.append(c)
+                    for t in tids:
+                        by_tile[t].append(c["id"])
             clips = {c["id"]: {} for c in pending}          # cid -> tid -> (file entry, input) or None
             stop = False
             for tid in sorted(by_tile, key=lambda t: (-len(by_tile[t]), t)):
@@ -1535,12 +1822,14 @@ class Job:
                     remove_quietly(zpath, zpath + ".json")      # every city of this tile is clipped: keep nothing
                 except Deferred as ex:
                     for cid in todo:
-                        self.wait(cid, sid, str(ex))
+                        if cid not in co:                    # a city clipped along waits for its own turn
+                            self.wait(cid, sid, str(ex))
                     if "deadline" in str(ex):
                         stop = True
                 except Exception as ex:  # noqa: BLE001
                     for cid in todo:
-                        self.fail(cid, sid, ex)
+                        if cid not in co:
+                            self.fail(cid, sid, ex)
                         clips[cid]["_error"] = True
             for c in pending:
                 cid = c["id"]
@@ -1558,130 +1847,176 @@ class Job:
         if not self.plan_only:
             keep = set()
             for sid in ("ghsl_built_s_2020", "ghsl_built_s_1975", "ghsl_built_h"):
-                for c in self.cities:
+                for c in (self.fleet.horizon if self.fleet is not None else self.cities):
                     if self.due(c["id"], sid):
                         for tid in ghsl_tiles_for_bbox(tiles, self.manifests[c["id"]].clip):
                             keep.add(f"{SOURCES[sid]['product'][1]}_V1_0_{tid}.zip")
             prune_tile_cache(keep=keep, limit=0)
 
     # OpenStreetMap -------------------------------------------------------------------------------------------
-    def run_osm(self):
+    def run_osm(self, kept_only=False):
+        """OpenStreetMap: the cheapest Geofabrik cover of every due city; each extract downloaded once and clipped for
+        every city it serves, CLIP_MAX_TARGETS at most per pass over the file (--fleet: also every admitted city it
+        covers entirely, and a download may advance across runs); the pieces of a city covered by several extracts
+        merged. `kept_only` (--fleet, first thing in a run): only the raw extracts already downloaded and waiting for
+        their clip."""
         pending = [c for c in self.cities if self.due(c["id"], "osm")]
-        if not pending:
+        has_raw = self.fleet is not None and not self.plan_only and os.path.isdir(DL_DIR) and \
+            any(n.endswith(".osm.pbf") for n in os.listdir(DL_DIR))
+        if (kept_only and not has_raw) or (not pending and not has_raw):
             return
         if not self.plan_only and not osm_libs():
             for c in pending:
                 self.wait(c["id"], "osm", "pyosmium (osmium) or numpy not installed in this interpreter")
             return
+        ex = self.extracts = self.extracts or Extracts(self.http)
         try:
-            feats = geofabrik_index(self.http)
-        except Deferred as ex:
+            feats = ex.load()
+        except Deferred as e:
             for c in pending:
-                self.wait(c["id"], "osm", str(ex))
+                self.wait(c["id"], "osm", str(e))
             return
-        except Exception as ex:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             for c in pending:
-                self.fail(c["id"], "osm", ex)
+                self.fail(c["id"], "osm", e)
             return
-        sizes, resolved = {}, {}
-
-        def size_of(fid, url):
-            if fid not in sizes:
-                try:
-                    resolved[fid] = resolve_extract(self.http, url)
-                    sizes[fid] = resolved[fid]["bytes"]
-                except Deferred:
-                    raise
-                except Exception as ex:  # noqa: BLE001
-                    print(f"  Geofabrik {fid}: {ex}", flush=True)
-                    sizes[fid] = None
-            return sizes[fid]
-
-        plans, cand_ids = {}, {}
+        kept = ex.kept_raws() if has_raw else {}
+        plans, cand_ids, sizes = {}, {}, {}
         for c in pending:
             cid = c["id"]
             m = self.manifests[cid]
-            pts = bbox_points(m.clip)
-            cands = candidate_extracts(feats, m.clip, pts)
+            cands = candidate_extracts(feats, m.clip, bbox_points(m.clip))
             cand_ids[cid] = [f["id"] for f in cands]
             try:
-                for f in cands:
-                    size_of(f["id"], f["pbf"])
-            except Deferred as ex:
-                self.wait(cid, "osm", str(ex))
+                plan = ex.plan(m.clip, self.lim.cap, cands)
+            except Deferred as e:
+                self.wait(cid, "osm", str(e))
                 continue
-            plan = plan_cover(cands, pts, sizes, self.lim.cap)
+            sizes.update({k: v for k, v in plan["candidates"].items() if isinstance(v, int)})
             if plan["ids"] is None:
-                self.wait(cid, "osm", plan["reason"])
+                unknown = [k for k, v in plan["candidates"].items() if v is None]
+                if self.fleet is not None and not self.plan_only and not unknown:
+                    self.fleet.defer(cid, "OpenStreetMap: " + plan["reason"])
+                self.wait(cid, "osm", plan["reason"] + (f" (size unknown: {', '.join(unknown)})" if unknown else ""))
                 if self.plan_only:
                     self.plan.setdefault(cid, {})["osm"] = {"extracts": None, "reason": plan["reason"]}
                 continue
             plans[cid] = plan["ids"]
             if self.plan_only:
                 self.plan.setdefault(cid, {})["osm"] = {
-                    "extracts": [{"id": i, "url": resolved[i]["url"], "bytes": sizes[i], "date": resolved[i]["date"]}
-                                 for i in plan["ids"]],
-                    "bytes": plan["bytes"],
-                    "candidates": {f["id"]: sizes.get(f["id"]) for f in cands}}
+                    "extracts": [{"id": i, "url": ex.info(i).get("url"), "bytes": sizes.get(i),
+                                  "date": ex.info(i).get("date")} for i in plan["ids"]],
+                    "bytes": plan["bytes"], "candidates": plan["candidates"]}
+        ex.save()
         if self.plan_only:
             return
         by_extract = {}
         for c in pending:
             for fid in plans.get(c["id"], []):
                 by_extract.setdefault(fid, []).append(c["id"])
+        for fid in kept:
+            by_extract.setdefault(fid, [])
+        order = sorted(by_extract, key=lambda f: (f not in kept, -len(by_extract[f]),
+                                                  sizes.get(f) or ex.info(f).get("bytes") or 0, f))
+        if kept_only:
+            order = [f for f in order if f in kept]
         pieces_dir = lambda cid: os.path.join(self.manifests[cid].dir, "_osm_pieces")  # noqa: E731
+        piece = lambda cid, fid: os.path.join(pieces_dir(cid), safe_name(fid) + ".osm.pbf")  # noqa: E731
+        active = {c["id"] for c in self.cities}
         current = set()
-        for fid in sorted(by_extract, key=lambda f: (-len(by_extract[f]), sizes[f], f)):
-            cids = [cid for cid in by_extract[fid] if not fresh_piece(os.path.join(pieces_dir(cid), safe_name(fid) + ".osm.pbf"))]
-            if not cids:
+        for fid in order:
+            cids = [cid for cid in by_extract[fid] if not fresh_piece(piece(cid, fid))]
+            extra = []
+            for c in self.co_clip_candidates("osm", active | set(plans)):
+                if ex.covers(fid, self.manifests[c["id"]].clip):
+                    plans[c["id"]] = [fid]               # merged below once its piece is there
+                    if not fresh_piece(piece(c["id"], fid)):
+                        extra.append(c["id"])
+            targets = cids + extra
+            if not targets:
+                if fid in kept:                          # a raw nobody needs any more
+                    remove_quietly(kept.pop(fid))
                 continue
-            info = self.unfinished_download(fid, resolved[fid]["url"]) or resolved[fid]
-            fname = info["url"].rsplit("/", 1)[-1]
-            raw = os.path.join(DL_DIR, safe_name(fid) + "--" + fname)
-            current.add(os.path.basename(raw))
-            # The raw extract is deleted once it is clipped, and by download() when it fails its own checks (size,
-            # md5). Anything else keeps the verified file for the next run, which reuses it instead of downloading it
-            # again: the deadline, SIGTERM (the guard's sentinel, a deploy restart: SystemExit, which no handler here
-            # catches), a 429 on the .md5, a clip that fails (out of memory). The clean-up below bounds how long.
+            if extra:
+                print(f"  osm {fid}: also clipped for {len(extra)} admitted cit{'y' if len(extra) == 1 else 'ies'} it "
+                      f"covers: {', '.join(extra)}", flush=True)
+            remaining = list(targets)
+            # The raw extract is deleted once it is clipped for every target, and by download() when it fails its own
+            # checks (size, md5). Anything else keeps the verified file for the next run, which reuses it instead of
+            # downloading it again: the deadline, SIGTERM (the guard's sentinel, a deploy restart: SystemExit, which no
+            # handler here catches), a 429 on the .md5, a clip that fails (out of memory). The clean-up below bounds
+            # how long.
             try:
                 self.lim.check_time(f"osm {fid}")
-                if not os.path.exists(raw) and self.lim.time_left() < clip_reserve_s(info["bytes"]):
-                    raise Deferred(f"osm {fid}: too little time left in this run to download and clip "
-                                   f"{info['bytes'] / MB:.0f} MB (next run)")
+                latest = ex.resolve(fid)
+                info = self.unfinished_download(fid, latest["url"]) or latest
+                fname = info["url"].rsplit("/", 1)[-1]
+                raw = os.path.join(DL_DIR, raw_prefix(fid) + fname)
+                current.add(os.path.basename(raw))
+                if not os.path.exists(raw):
+                    if self.fleet is not None:
+                        others = [p for f, p in kept.items() if f != fid and os.path.exists(p)]
+                        if others:
+                            raise Deferred(f"osm {fid}: {os.path.basename(others[0])} waits for its clip: no other "
+                                           "extract is downloaded meanwhile")
+                    elif self.lim.time_left() < clip_reserve_s(info["bytes"]):
+                        raise Deferred(f"osm {fid}: too little time left in this run to download and clip "
+                                       f"{info['bytes'] / MB:.0f} MB (next run)")
                 md5 = parse_md5(self.http.get_small(info["url"] + ".md5", SMALL_MAX_BYTES).decode("ascii", "replace"), fname)
-                got = download(self.http, info["url"], raw, info["bytes"], md5=md5)
+                got = download(self.http, info["url"], raw, info["bytes"], md5=md5, partial_ok=self.fleet is not None)
+                if self.fleet is not None:
+                    kept[fid] = raw
                 print(f"  osm {fid}: {got['bytes'] / 1e6:.0f} MB downloaded ({got['downloadedNow'] / 1e6:.0f} MB now), "
-                      f"md5 verified; clipping for {', '.join(cids)}", flush=True)
-                if self.lim.time_left() < clip_reserve_s(info["bytes"]):
-                    raise Deferred(f"osm {fid}: downloaded; too little time left to clip it in this run (next run)")
-                targets = []
-                for cid in cids:
-                    os.makedirs(pieces_dir(cid), exist_ok=True)
-                    targets.append({"id": cid, "bbox": self.manifests[cid].clip,
-                                    "out": os.path.join(pieces_dir(cid), safe_name(fid) + ".osm.pbf")})
-                t0 = time.time()
-                counts = clip_osm(raw, targets, deadline=self.lim.deadline)
-                print(f"  osm {fid}: clipped in {time.time() - t0:.0f} s: {counts}", flush=True)
-                for t in targets:
-                    write_json_atomic(t["out"] + ".json", {
-                        "extract": fid, "url": info["url"], "bytes": got["bytes"], "md5": got["md5"],
-                        "md5Verified": True, "sha256": got["sha256"], "date": info["date"],
-                        "lastModified": info.get("lastModified"), "counts": counts[t["id"]], "clipped": now_iso()})
-                remove_quietly(raw)          # clipped: the raw extract is not kept
-            except Deferred as ex:
-                for cid in cids:
-                    self.wait(cid, "osm", str(ex))
-                if "deadline" in str(ex):
+                      f"md5 verified; clipping for {', '.join(targets)}", flush=True)
+                attempts_file = raw + ".clip.json"
+                while remaining:
+                    if self.lim.time_left() < clip_reserve_s(info["bytes"]):
+                        raise Deferred(f"osm {fid}: downloaded; too little time left to clip it in this run (next run)")
+                    # a pass that did not end (deadline, the guard's SIGTERM, out of memory) counts: the next pass
+                    # takes half the cities, and after CLIP_MAX_ATTEMPTS the extract is given up (back-off)
+                    cut = read_json(attempts_file, {}).get("cut", 0)
+                    if cut >= CLIP_MAX_ATTEMPTS:
+                        remove_quietly(raw, attempts_file)
+                        kept.pop(fid, None)
+                        raise SourceError(f"the clip of {fid} did not end {cut} times (deadline, guard stop or memory): "
+                                          "given up, the raw extract is removed")
+                    chunk = []
+                    for cid in remaining[:max(1, CLIP_MAX_TARGETS >> cut)]:
+                        os.makedirs(pieces_dir(cid), exist_ok=True)
+                        chunk.append({"id": cid, "bbox": self.manifests[cid].clip, "out": piece(cid, fid)})
+                    write_json_atomic(attempts_file, {"cut": cut + 1, "at": now_iso()})
+                    t0 = time.time()
+                    counts = clip_osm(raw, chunk, deadline=self.lim.deadline)
+                    write_json_atomic(attempts_file, {"cut": 0, "at": now_iso()})
+                    print(f"  osm {fid}: clipped in {time.time() - t0:.0f} s: {counts}", flush=True)
+                    for t in chunk:
+                        if t["id"] in counts:
+                            write_json_atomic(t["out"] + ".json", {
+                                "extract": fid, "url": info["url"], "bytes": got["bytes"], "md5": got["md5"],
+                                "md5Verified": True, "sha256": got["sha256"], "date": info["date"],
+                                "lastModified": info.get("lastModified"), "counts": counts[t["id"]],
+                                "clipped": now_iso()})
+                    postponed = [t["id"] for t in chunk if t["id"] not in counts]
+                    if postponed:
+                        print(f"  osm {fid}: postponed to another pass (memory): {', '.join(postponed)}", flush=True)
+                    remaining = [cid for cid in remaining if cid not in counts]
+                remove_quietly(raw, attempts_file)    # clipped for every target: the raw extract is not kept
+                kept.pop(fid, None)
+            except Deferred as e:
+                for cid in remaining:
+                    self.wait(cid, "osm", str(e))
+                if "deadline" in str(e):
                     break
-            except Exception as ex:  # noqa: BLE001
-                for cid in cids:
-                    self.fail(cid, "osm", ex)
+            except Exception as e:  # noqa: BLE001
+                for cid in remaining:
+                    self.fail(cid, "osm", e)
         # transient files no unfinished city needs any more: extracts of no such city, parts idle for a week, raw
         # extracts older than a day that this run did not use. An unfinished city is a pending one (every candidate
         # extract, even when its planning failed in this run: a 429 on a HEAD must not cost a half-downloaded
-        # extract) or one whose last attempt failed (waiting for its retry, its raw extract kept).
-        if os.path.isdir(DL_DIR):
-            protect = set(by_extract)
+        # extract) or one whose last attempt failed (waiting for its retry, its raw extract kept); --fleet: also a
+        # raw extract still waiting for its clip.
+        if os.path.isdir(DL_DIR) and not kept_only:
+            protect = set(by_extract) | set(kept)
             for c in self.cities:
                 cid = c["id"]
                 if cid in cand_ids:
@@ -1689,21 +2024,21 @@ class Job:
                 elif self.manifests[cid].entry("osm").get("status") not in ("done", "absent"):
                     clip = self.manifests[cid].clip
                     protect.update(f["id"] for f in candidate_extracts(feats, clip, bbox_points(clip)))
-            active = tuple(safe_name(f) + "--" for f in protect)
+            active_prefixes = tuple(raw_prefix(f) for f in protect)
             for name in os.listdir(DL_DIR):
                 path = os.path.join(DL_DIR, name)
                 age = time.time() - os.path.getmtime(path)
                 raw_done = name.endswith(".osm.pbf")
-                if not name.startswith(active) or age > 7 * 86400 or (raw_done and age > 86400 and name not in current):
+                if not name.startswith(active_prefixes) or age > 7 * 86400 or \
+                        (raw_done and age > 86400 and name not in current):
                     remove_quietly(path)
+            for name in os.listdir(DL_DIR):           # the clip attempts of a raw extract that is gone
+                if name.endswith(".clip.json") and not os.path.exists(os.path.join(DL_DIR, name[:-len(".clip.json")])):
+                    remove_quietly(os.path.join(DL_DIR, name))
         # cities whose pieces are all there: merge, record, drop the pieces
-        for c in pending:
-            cid = c["id"]
-            ids = plans.get(cid)
-            if not ids:
-                continue
+        for cid, ids in plans.items():
             pd = pieces_dir(cid)
-            pieces = [os.path.join(pd, safe_name(fid) + ".osm.pbf") for fid in ids]
+            pieces = [piece(cid, fid) for fid in ids]
             if not all(os.path.exists(p) for p in pieces):
                 continue
             m = self.manifests[cid]
@@ -1726,8 +2061,8 @@ class Job:
                                         "railRoutes": sorted(RAIL_ROUTES)}})
                 shutil.rmtree(pd, ignore_errors=True)
                 print(f"  {cid}/osm: {os.path.getsize(out) / 1e6:.1f} MB kept ({len(pieces)} extract(s))", flush=True)
-            except Exception as ex:  # noqa: BLE001
-                self.fail(cid, "osm", ex)
+            except Exception as e:  # noqa: BLE001
+                self.fail(cid, "osm", e)
 
     def unfinished_download(self, fid, latest_url):
         """An extract download of an earlier run (a finished raw file kept because its clip was cut, or a .part) that
@@ -1763,10 +2098,17 @@ class Job:
                  "osm": self.run_osm}
         import contextlib
         env = contextlib.nullcontext()
-        if raster_libs():
+        try:
             import rasterio
             env = rasterio.Env(**GDAL_ENV)
+        except Exception:  # noqa: BLE001 — without rasterio the raster sources wait (raster_libs)
+            pass
         with env:
+            if self.fleet is not None and "osm" in self.groups and not self.plan_only:
+                # a raw extract downloaded by an earlier run and not clipped yet goes first: the whole run is there
+                # for its clip, and no other extract is downloaded while it waits
+                self.run_osm(kept_only=True)
+                self.cities = [c for c in self.cities if not self.fleet.is_deferred(c["id"])]
             for g in GROUPS:
                 if g not in self.groups:
                     continue
@@ -1775,6 +2117,243 @@ class Job:
                     break
                 print(f"== {g}", file=sys.stderr if self.plan_only else sys.stdout, flush=True)
                 steps[g]()
+
+
+# ---------------------------------------------------------------------------------------------- the fleet
+def fleet_queue(pinned_path, priority_path=None, top_path=None):
+    """The cities of --fleet, in order: the pinned ones (their own boxes), the validation cities of the priority
+    list, then cities_top1000.json by rank, each once. Returns (queue, problems); every entry is {'id', 'name',
+    'bbox', 'rank', 'tier': 'pinned' | 'priority' | 'rank'} (+ 'reasons' for the priority ones)."""
+    priority_path, top_path = priority_path or FLEET_PRIORITY, top_path or FLEET_TOP
+    top = read_json(top_path, None)
+    rows = top.get("cities") if isinstance(top, dict) else None
+    if not isinstance(rows, list):
+        raise SystemExit(f"{top_path}: no 'cities' list")
+    by_id = {c["id"]: {"id": c["id"], "name": c.get("name", c["id"]), "bbox": c["bbox"], "rank": c.get("rank")}
+             for c in rows if isinstance(c, dict) and c.get("id") and isinstance(c.get("bbox"), list)
+             and len(c["bbox"]) == 4}
+    queue, seen, problems = [], set(), []
+
+    def add(c, tier, **extra):
+        if c["id"] not in seen:
+            seen.add(c["id"])
+            queue.append(dict(c, tier=tier, **extra))
+
+    for c in load_cities(pinned_path, None):
+        add(dict(c, rank=by_id.get(c["id"], {}).get("rank")), "pinned")
+    pri = read_json(priority_path, None)
+    prows = pri.get("cities") if isinstance(pri, dict) else None
+    if not isinstance(prows, list):
+        problems.append(f"{os.path.basename(priority_path)}: no 'cities' list, no priority")
+        prows = []
+    for row in prows:
+        cid = row.get("id") if isinstance(row, dict) else row
+        if cid not in by_id:
+            problems.append(f"priority city {cid!r} is not in {os.path.basename(top_path)}: skipped")
+            continue
+        reasons = row.get("reasons") if isinstance(row, dict) and isinstance(row.get("reasons"), list) else None
+        add(by_id[cid], "priority", **({"reasons": reasons} if reasons else {}))
+    for c in sorted(by_id.values(), key=lambda c: (c["rank"] if isinstance(c["rank"], int) else 10 ** 9, c["id"])):
+        add(c, "rank")
+    return queue, problems
+
+
+class Fleet:
+    """--fleet: the queue, how far the kept-cap admits it, the deferred cities and the coverage manifest.
+
+    Admission: the bytes kept now (every city folder) plus, for every admitted city not covered yet, what it still
+    needs to reach the average size of a covered city (DEFAULT_CITY_BYTES until MEASURED_MIN_CITIES are covered)
+    must fit the kept-cap. The queue is admitted in order up to the first city that does not fit: from there on no
+    new city is started (`cap_note` says so). The pinned cities are always admitted. A downloaded extract or tile is
+    clipped for every admitted city it serves; a run works on the pinned cities and on --max-active admitted cities
+    not covered yet (those whose OpenStreetMap is clipped first: they need only the cheap sources)."""
+
+    def __init__(self, queue, margin_km, kept_cap, max_active, refresh_days, extract_cap):
+        self.queue = queue
+        self.tier = {c["id"]: c["tier"] for c in queue}
+        self.manifests = {c["id"]: Manifest(c, margin_km=margin_km) for c in queue}
+        self.kept_cap = int(kept_cap)
+        self.max_active = int(max_active)
+        self.refresh_days = refresh_days
+        self.extract_cap = int(extract_cap)
+        prev = read_json(COVERAGE_FILE, {})
+        rows = prev.get("cities") if isinstance(prev, dict) else None
+        self.prev = rows if isinstance(rows, dict) else {}
+        self.deferred = {cid: {k: e.get(k) for k in ("reason", "at", "capBytes")} for cid, e in self.prev.items()
+                         if isinstance(e, dict) and e.get("status") == "deferred" and cid in self.manifests}
+        self.horizon, self.active = [], []
+        self.avg, self.measured, self.kept, self.projected = DEFAULT_CITY_BYTES, 0, 0, 0
+        self.cap_note = None
+        self.notes = []
+        self.status = None
+        self.out = sys.stdout              # --plan: stderr (stdout carries the plan)
+
+    def refreshes(self, cid):
+        """Only the pinned cities are refreshed (OpenStreetMap, every --refresh-days); the others wait for the bake."""
+        return self.tier.get(cid) == "pinned"
+
+    def city_bytes(self, cid):
+        total = 0
+        for root, _, files in os.walk(self.manifests[cid].dir):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        return total
+
+    def complete(self, cid):
+        m = self.manifests[cid]
+        return all(source_complete(m, sid) for sid in COVERAGE_SOURCES)
+
+    def is_deferred(self, cid, now=None):
+        d = self.deferred.get(cid)
+        if not d:
+            return False
+        now = time.time() if now is None else now
+        if now - (parse_iso(d.get("at") or "") or 0) > DEFER_RECHECK_S:
+            return False                       # planned again
+        cap = d.get("capBytes")
+        return not (isinstance(cap, int) and self.extract_cap > cap)
+
+    def defer(self, cid, reason):
+        if cid not in self.manifests or self.tier.get(cid) == "pinned":
+            return                             # a pinned city is never deferred: it waits, and says why
+        self.deferred[cid] = {"reason": reason, "at": now_iso(), "capBytes": self.extract_cap}
+        print(f"  {cid}: deferred ({reason})", file=self.out, flush=True)
+
+    def admit(self, sizes, done):
+        measured = [sizes[c] for c in done if sizes[c] > 0]
+        self.measured = len(measured)
+        self.avg = int(sum(measured) / len(measured)) if len(measured) >= MEASURED_MIN_CITIES else DEFAULT_CITY_BYTES
+        self.kept = projected = sum(sizes.values())
+        self.horizon, self.cap_note = [], None
+        for i, c in enumerate(self.queue):
+            cid = c["id"]
+            if self.is_deferred(cid):
+                continue
+            if cid not in done:
+                extra = max(0, self.avg - sizes[cid])
+                if projected + extra > self.kept_cap and c["tier"] != "pinned":
+                    open_ = sum(1 for x in self.horizon if x["id"] not in done)
+                    self.cap_note = (f"kept-cap {self.kept_cap / 1e9:g} GB: {self.kept / 1e9:.2f} GB kept + "
+                                     f"{(projected - self.kept) / 1e9:.2f} GB expected for the {open_} admitted cities "
+                                     f"not covered yet (about {self.avg / MB:.0f} MB each): no city is started from "
+                                     f"{cid} (queue position {i + 1}) on")
+                    break
+                projected += extra
+            self.horizon.append(c)
+        self.projected = projected
+
+    def select(self):
+        """The cities of this run: every pinned one (refresh), then --max-active admitted cities not covered yet."""
+        sizes = {cid: self.city_bytes(cid) for cid in self.manifests}
+        done = {cid for cid in self.manifests if self.complete(cid)}
+        self.admit(sizes, done)
+        todo = [c for c in self.horizon if c["tier"] != "pinned" and c["id"] not in done]
+        todo.sort(key=lambda c: 0 if source_complete(self.manifests[c["id"]], "osm") else 1)   # stable: queue order
+        self.active = [c for c in self.horizon if c["tier"] == "pinned"] + todo[:max(0, self.max_active)]
+        return self.active
+
+    def preplan(self, extracts):
+        """The OpenStreetMap cover of every active city that still needs one, before anything is fetched for it: a
+        city no extract under the cap can cover is deferred now. Returns the cities deferred."""
+        newly = []
+        for c in self.active:
+            cid = c["id"]
+            m = self.manifests[cid]
+            if c["tier"] == "pinned" or not source_due(m, "osm", 0):
+                continue
+            plan = extracts.plan(m.clip, self.extract_cap)
+            if plan["ids"] is not None:
+                self.deferred.pop(cid, None)
+            elif not any(v is None for v in plan["candidates"].values()):    # sizes known: a real answer
+                self.defer(cid, "OpenStreetMap: " + plan["reason"])
+                newly.append(cid)
+        return newly
+
+    def verify(self, cid):
+        """sha256 of every clipped file against its manifest; a file that differs is removed, so the source is
+        fetched again. Returns (all fine, bytes read)."""
+        m = self.manifests[cid]
+        ok, read = True, 0
+        for sid in COVERAGE_SOURCES:
+            for f in m.entry(sid).get("files", []):
+                p = os.path.join(m.dir, f["name"])
+                read += f.get("bytes") or 0
+                if not os.path.isfile(p) or file_digests(p)["sha256"] != f.get("sha256"):
+                    print(f"  {cid}/{sid}: {f['name']} differs from its manifest: removed, fetched again", flush=True)
+                    remove_quietly(p)
+                    ok = False
+        return ok, read
+
+    def report(self, write=True, rotate=True):
+        """The coverage manifest (<root>/coverage.json, private) and the counts for the run summary. Every city that
+        became covered is checked by sha256, then (`rotate`: not after an interruption, when the guard's SIGKILL may
+        follow) the covered cities verified longest ago, VERIFY_BYTES_PER_RUN."""
+        now = now_iso()
+        sizes = {cid: self.city_bytes(cid) for cid in self.manifests}
+        done = {cid for cid in self.manifests if self.complete(cid)}
+        verified = {cid: (self.prev.get(cid) or {}).get("verified") for cid in done}
+        newly = [c["id"] for c in self.queue if c["id"] in done and (self.prev.get(c["id"]) or {}).get("status") != "covered"]
+        older = sorted((cid for cid in done if cid not in newly), key=lambda cid: verified.get(cid) or "")
+        budget = VERIFY_BYTES_PER_RUN if rotate else 0
+        for cid in (newly + older) if write else []:
+            if cid not in newly and budget <= 0:
+                break
+            ok, read = self.verify(cid)
+            budget -= read
+            if ok:
+                verified[cid] = now
+            else:
+                done.discard(cid)
+                sizes[cid] = self.city_bytes(cid)
+        self.admit(sizes, done)
+        admitted = {c["id"] for c in self.horizon}
+        cities, counts = {}, {"covered": 0, "pending": 0, "deferred": 0}
+        for i, c in enumerate(self.queue):
+            cid = c["id"]
+            m, prev = self.manifests[cid], self.prev.get(cid) or {}
+            row = {"tier": c["tier"], "rank": c.get("rank"), "queue": i + 1}
+            if c.get("reasons"):
+                row["reasons"] = c["reasons"]
+            if cid in done:
+                osm = m.entry("osm")
+                row.update({"status": "covered", "bytes": sizes[cid],
+                            "date": prev.get("date") if prev.get("status") == "covered" and prev.get("date") else now,
+                            "verified": verified.get(cid),
+                            "extracts": sorted({x.get("extract") for x in osm.get("inputs", []) if x.get("extract")}),
+                            "osmDate": (osm.get("osmDates") or [None])[-1],
+                            "refresh": (f"OpenStreetMap every {self.refresh_days:g} days" if c["tier"] == "pinned"
+                                        else "none until the layers are baked")})
+            elif self.is_deferred(cid):
+                d = self.deferred[cid]
+                row.update({"status": "deferred", "reason": d.get("reason"), "at": d.get("at"),
+                            "capBytes": d.get("capBytes")})
+                if sizes[cid]:
+                    row["bytes"] = sizes[cid]
+            else:
+                row["status"] = "pending"
+                if sizes[cid] or m.doc["sources"]:
+                    row.update({"reason": "in progress", "bytes": sizes[cid]})
+                else:
+                    row["reason"] = "queued" if cid in admitted else "beyond the kept-cap"
+            counts[row["status"]] += 1
+            cities[cid] = row
+        doc = {"schema": SCHEMA, "updated": now,
+               "doc": "Coverage of the layer sources fleet (fleet/layer_sources.py --fleet, metroline-ops): per city "
+                      "covered (every source but Pelletier clipped and verified) / pending / deferred (no OpenStreetMap "
+                      "extract under the cap covers it), bytes kept, dates, extracts used. Private: never served.",
+               "queue": {t: sum(1 for c in self.queue if c["tier"] == t) for t in ("pinned", "priority", "rank")},
+               "counts": counts, "total": len(self.queue), "keptBytes": sum(sizes.values()),
+               "keptCapBytes": self.kept_cap, "averageCityBytes": self.avg, "measuredCities": self.measured,
+               "admitted": len(self.horizon), "capReached": self.cap_note is not None, "capNote": self.cap_note,
+               "extractCapBytes": self.extract_cap, "active": [c["id"] for c in self.active], "notes": self.notes,
+               "cities": cities}
+        if write:
+            write_json_atomic(COVERAGE_FILE, doc)
+        self.status = {k: v for k, v in doc.items() if k not in ("cities", "doc")}
+        return self.status
 
 
 def _is_not_found(ex):
@@ -1813,6 +2392,9 @@ def prune_tile_cache(keep, limit):
 
 # ---------------------------------------------------------------------------------------------- reports
 def summarise(job, started, note):
+    """The run summary (copied by the agent into the private status) and the state of every city with a manifest.
+    --fleet: the summary lists only the cities of this run (the catalogue and coverage.json have them all) and carries
+    the fleet counts, which the agent publishes."""
     cities = {}
     kept = 0
     for cid, m in job.manifests.items():
@@ -1823,25 +2405,36 @@ def summarise(job, started, note):
                 continue
             row[sid] = e.get("status")
             kept += sum(f.get("bytes", 0) for f in e.get("files", []))
-        cities[cid] = row
+        if job.fleet is None or row:
+            cities[cid] = row
     transient = 0
     for d in (DL_DIR, TILE_DIR):
         if os.path.isdir(d):
             transient += sum(os.path.getsize(os.path.join(d, n)) for n in os.listdir(d))
-    return {"updated": now_iso(), "started": started, "note": note, "cities": cities, "keptBytes": kept,
-            "transientBytesNow": transient, "networkBytesThisRun": job.lim.used, "budgetBytes": job.lim.budget,
-            "requestsThisRun": job.http.requests, "waiting": job.waiting, "notes": job.notes}
+    s = {"updated": now_iso(), "started": started, "note": note, "cities": cities, "keptBytes": kept,
+         "transientBytesNow": transient, "networkBytesThisRun": job.lim.used, "budgetBytes": job.lim.budget,
+         "requestsThisRun": job.http.requests, "waiting": job.waiting, "notes": job.notes}
+    if job.lim.ledger is not None:
+        s["network24hBytes"] = job.lim.ledger.before + job.lim.used
+        s["network24hCapBytes"] = job.lim.ledger.cap
+    if job.fleet is not None:
+        mine = {c["id"] for c in job.cities} | job.touched
+        s["cities"] = {cid: row for cid, row in cities.items() if cid in mine}
+        s["fleet"] = job.fleet.status
+    return s, cities
 
 
 def write_reports(job, started, note):
-    s = summarise(job, started, note)
+    if job.fleet is not None:
+        job.fleet.report(rotate=note != "interrupted")
+    s, cities = summarise(job, started, note)
     write_json_atomic(SUMMARY_FILE, s)
     catalogue = {"schema": SCHEMA, "updated": s["updated"],
                  "doc": "Open-data sources fetched and clipped by fleet/layer_sources.py (metroline-ops) for the "
                         "per-city layers; one manifest per city in <city>/sources.json. Private: never served.",
                  "sources": {sid: {k: v for k, v in meta.items() if k not in ("product", "group")}
                              for sid, meta in SOURCES.items()},
-                 "cities": s["cities"], "keptBytes": s["keptBytes"]}
+                 "cities": cities, "keptBytes": s["keptBytes"]}
     write_json_atomic(CATALOGUE, catalogue)
     return s
 
@@ -1889,6 +2482,28 @@ def _on_term(signum, frame):
     raise SystemExit(128 + signum)
 
 
+def start_fleet(fleet, groups, http):
+    """--fleet: the cities of this run, after deferring the active cities no extract under the cap can cover."""
+    fleet.select()
+    extracts = None
+    if "osm" in groups:
+        extracts = Extracts(http)
+        try:
+            extracts.load()
+            for _ in range(10):                # a deferred city frees its place for the next one
+                if not fleet.preplan(extracts):
+                    break
+                fleet.select()
+        except Exception as ex:  # noqa: BLE001 — Geofabrik busy, budget: the run plans OpenStreetMap later
+            fleet.notes.append(f"OpenStreetMap not planned before the run: {ex}"[:300])
+        extracts.save()
+    print(f"fleet: {len(fleet.horizon)} of {len(fleet.queue)} cities admitted (kept {fleet.kept / 1e9:.2f} GB, cap "
+          f"{fleet.kept_cap / 1e9:g} GB, about {fleet.avg / MB:.0f} MB per city); this run: "
+          f"{', '.join(c['id'] for c in fleet.active)}" + (f"; {fleet.cap_note}" if fleet.cap_note else ""),
+          file=fleet.out, flush=True)
+    return extracts
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--cities", default=os.path.join(HERE, "cities.pinned.json"))
@@ -1896,9 +2511,15 @@ def main(argv=None):
     ap.add_argument("--sources", default=",".join(GROUPS), help="any of " + ",".join(GROUPS))
     ap.add_argument("--budget-minutes", type=float, default=45)
     ap.add_argument("--budget-mb", type=float, default=2000)
+    ap.add_argument("--net-cap-24h-mb", type=float, default=8000, help="network over any 24 hours, across runs")
     ap.add_argument("--max-download-mb", type=float, default=1024)
     ap.add_argument("--refresh-days", type=float, default=90)
     ap.add_argument("--margin-km", type=float, default=CLIP_MARGIN_KM)
+    ap.add_argument("--fleet", action="store_true", help="the queue: pinned, fleet/layer_priority.json, top-1000 by rank")
+    ap.add_argument("--priority", default=FLEET_PRIORITY)
+    ap.add_argument("--top", default=FLEET_TOP)
+    ap.add_argument("--max-active", type=int, default=12, help="--fleet: cities not covered yet worked on per run")
+    ap.add_argument("--kept-cap-mb", type=float, default=8000, help="--fleet: cap on the clipped sources kept")
     ap.add_argument("--plan", action="store_true", help="only look (index, HEAD requests): print what a run would fetch")
     a = ap.parse_args(argv)
     groups = [g.strip() for g in a.sources.split(",") if g.strip()]
@@ -1907,6 +2528,8 @@ def main(argv=None):
         raise SystemExit(f"--sources: unknown {bad}")
     if a.max_download_mb > a.budget_mb:
         raise SystemExit("--max-download-mb must not exceed --budget-mb (a capped file must fit one run)")
+    if a.fleet and a.only:
+        raise SystemExit("--only and --fleet do not mix")
     cities = load_cities(a.cities, a.only)
     signal.signal(signal.SIGTERM, _on_term)
     os.makedirs(ROOT, exist_ok=True)
@@ -1918,9 +2541,17 @@ def main(argv=None):
         return 0
     started = now_iso()
     deadline = time.time() + a.budget_minutes * 60
-    lim = Limits(a.budget_mb * MB, deadline, a.max_download_mb * MB, guard_thresholds())
+    ledger = NetLedger(NET_LEDGER, a.net_cap_24h_mb * MB)
+    lim = Limits(a.budget_mb * MB, deadline, a.max_download_mb * MB, guard_thresholds(), ledger=ledger)
     http = Http(lim)
-    job = Job(cities, groups, lim, http, a.refresh_days, a.margin_km, plan_only=a.plan)
+    fleet = None
+    if a.fleet:
+        queue, problems = fleet_queue(a.cities, a.priority, a.top)
+        fleet = Fleet(queue, a.margin_km, a.kept_cap_mb * MB, a.max_active, a.refresh_days, a.max_download_mb * MB)
+        fleet.notes.extend(problems)
+        fleet.out = sys.stderr if a.plan else sys.stdout
+        cities = []                    # chosen by start_fleet() once the run may start
+    job = Job(cities, groups, lim, http, a.refresh_days, a.margin_km, plan_only=a.plan, fleet=fleet)
     note = "interrupted"
     try:
         if not a.plan:
@@ -1929,17 +2560,32 @@ def main(argv=None):
                 note = "not started: " + why
                 print(note, flush=True)
                 return 0
+        if fleet is not None:
+            job.extracts = start_fleet(fleet, groups, http)
+            job.cities = fleet.active
         job.run()
         note = "plan only" if a.plan else ("ok" if not job.waiting else "partial: some sources wait for the next run")
+        if job.fleet is not None and job.fleet.cap_note and not a.plan:
+            note += "; " + job.fleet.cap_note
         return 0
     finally:
+        ledger.flush()
         if a.plan:
-            print(json.dumps(plan_totals(job.plan), indent=2, ensure_ascii=False))
+            out = plan_totals(job.plan)
+            if job.fleet is not None:
+                out["_fleet"] = {"active": [c["id"] for c in job.fleet.active], "admitted": len(job.fleet.horizon),
+                                 "deferred": {cid: d["reason"] for cid, d in job.fleet.deferred.items()},
+                                 "capNote": job.fleet.cap_note, "notes": job.fleet.notes}
+            print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
             s = write_reports(job, started, note)
-            print(f"run: {note}; network {s['networkBytesThisRun'] / 1e6:.0f} MB of {s['budgetBytes'] / 1e6:.0f}; kept "
+            fl = s.get("fleet") or {}
+            print(f"run: {note}; network {s['networkBytesThisRun'] / 1e6:.0f} MB of {s['budgetBytes'] / 1e6:.0f} "
+                  f"({s['network24hBytes'] / 1e9:.2f} of {s['network24hCapBytes'] / 1e9:g} GB in 24 h); kept "
                   f"{s['keptBytes'] / 1e6:.1f} MB; transient now {s['transientBytesNow'] / 1e6:.0f} MB; "
-                  f"waiting {sum(len(v) for v in s['waiting'].values())}", flush=True)
+                  f"waiting {sum(len(v) for v in s['waiting'].values())}"
+                  + (f"; covered {fl['counts']['covered']} of {fl['total']}, deferred {fl['counts']['deferred']}"
+                     if fl else ""), flush=True)
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
 
