@@ -488,7 +488,7 @@ def run_jobs(state: dict, jobs_cfg, status: Status, deadline: float, grd: Guard)
                 js["status"] = "ok" if rc == 0 else f"failed (rc {rc})"
             if sentinel is not None:
                 js["sentinel_checks"] = sentinel.checks
-                grd.save()   # the sentinel's samples serve the next gate's "no pageouts in 5 minutes"
+                grd.save()   # the sentinel's samples serve the next gate's pageout rate
             log(f"job {jid}: rc={rc} in {js['duration_s']}s" + (f" (guard: {sentinel.stop_reason})" if sentinel and sentinel.stop_reason else ""))
         except Exception as e:  # noqa: BLE001  — one malformed job never blocks the others
             msg = f"job {job.get('id', '?') if isinstance(job, dict) else '?'}: configuration error {e!r}"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-guard.py — start gate and sentinel for the heavy data jobs (grid_fleet, poi_fleet) on a shared Mac.
+guard.py — start gate and sentinel for the heavy data jobs (grid_fleet, poi_fleet, layer_sources) on a shared Mac.
 
 The data host also runs another production service, whose own guard wants >= 30 GB of free disk and whose nightly
 backup and graph rebuild run between 03:15 and 06:30 local time. The data jobs must never be the reason that
@@ -10,8 +10,10 @@ START GATE — checked right before a heavy job starts. A job that does not pass
 it is not recorded as run.
   - free disk >= 38 GB on the volume of the data folders;
   - system-wide free memory >= 25 % (`memory_pressure -Q`);
-  - no pageouts in the last 5 minutes (`vm_stat`, compared with a sample kept from an earlier tick: the newest
-    sample at least 5 and at most 30 minutes old; without one the job waits for the next tick);
+  - pageouts slower than 1 MiB per minute (`vm_stat`, compared with a sample kept from an earlier tick: the newest
+    sample at least 5 and at most 30 minutes old; without one the job waits for the next tick). A rate, not "none at
+    all": on a shared 16 GB Mac in daily use the kernel pages out a few KB now and then with most of the memory free
+    (3 Dec 2026: 14 pages, 56 KB, in 10 minutes at 72 % free), and an all-or-nothing rule kept every heavy job waiting;
   - 1-minute load average < 8;
   - the job's whole window (now .. now + its timeout) stays outside 03:15-06:30 local time.
   Swap USED is not a gate: on macOS it does not shrink after a peak of the other service, and an absolute threshold
@@ -47,8 +49,9 @@ DEFAULTS = {
     "mem_free_start_pct": 25.0,      # start only with at least this much free memory (memory_pressure)
     "mem_free_stop_pct": 15.0,       # sentinel: stop below this
     "load_max": 8.0,                 # start only with a 1-minute load average below this
-    "pageout_quiet_s": 300,          # start only with no pageouts during the last 5 minutes
-    "pageout_ref_max_age_s": 1800,   # ... measured against a sample at most this old
+    "pageout_quiet_s": 300,          # the start rate is measured against a sample at least this old ...
+    "pageout_ref_max_age_s": 1800,   # ... and at most this old
+    "pageout_start_mib_per_min": 1.0,  # start only with pageouts slower than this over that window
     "swap_growth_stop_mb": 256.0,    # sentinel: stop when swap used grew this much since the start
     "pageout_stop_mib_per_min": 16.0,  # sentinel: stop when pageouts run faster than this
     "quiet_start": "03:15",          # the other service's night window (local time): no heavy job inside it
@@ -100,6 +103,13 @@ def thresholds(overrides=None):
     if th["mem_free_stop_pct"] > th["mem_free_start_pct"]:
         problems.append("guard: mem_free_stop_pct above mem_free_start_pct, memory defaults kept")
         th["mem_free_start_pct"], th["mem_free_stop_pct"] = DEFAULTS["mem_free_start_pct"], DEFAULTS["mem_free_stop_pct"]
+    if th["pageout_start_mib_per_min"] > th["pageout_stop_mib_per_min"]:
+        problems.append("guard: pageout_start_mib_per_min above pageout_stop_mib_per_min, pageout defaults kept")
+        th["pageout_start_mib_per_min"] = DEFAULTS["pageout_start_mib_per_min"]
+        th["pageout_stop_mib_per_min"] = DEFAULTS["pageout_stop_mib_per_min"]
+    if th["pageout_quiet_s"] > th["pageout_ref_max_age_s"]:
+        problems.append("guard: pageout_quiet_s above pageout_ref_max_age_s, pageout window defaults kept")
+        th["pageout_quiet_s"], th["pageout_ref_max_age_s"] = DEFAULTS["pageout_quiet_s"], DEFAULTS["pageout_ref_max_age_s"]
     return th, problems
 
 
@@ -176,7 +186,7 @@ class Probe:
 
 # ------------------------------------------------------------------------------------------------- history
 class History:
-    """Pageout samples kept between ticks (private state), for the "no pageouts in the last 5 minutes" rule."""
+    """Pageout samples kept between ticks (private state), for the start gate's pageout rate."""
 
     def __init__(self, path):
         self.path = path
@@ -249,15 +259,23 @@ def check_start(sample, history, th, timeout_s, now_local=None) -> dict:
         reasons.append("free memory not measurable (memory_pressure)")
     elif mem < th["mem_free_start_pct"]:
         reasons.append(f"free memory {mem:g}% < {th['mem_free_start_pct']:g}%")
+    rate = None
     if outs is None:
         reasons.append("pageouts not measurable (vm_stat)")
     else:
         ref = history.reference(sample["t"], th)
+        page = sample.get("page_size")
         if ref is None or ref["pageouts"] > outs:
             reasons.append(f"no pageout sample from {th['pageout_quiet_s'] // 60}-{th['pageout_ref_max_age_s'] // 60} "
                            "minutes ago yet: next tick")
-        elif outs > ref["pageouts"]:
-            reasons.append(f"{outs - ref['pageouts']} pageouts in the last {round((sample['t'] - ref['t']) / 60)} minutes")
+        elif not page:
+            reasons.append("page size not measurable (vm_stat)")
+        else:
+            minutes = (sample["t"] - ref["t"]) / 60
+            rate = (outs - ref["pageouts"]) * page / 1048576 / minutes
+            if rate >= th["pageout_start_mib_per_min"]:
+                reasons.append(f"pageouts {rate:.2f} MiB/min over the last {round(minutes)} minutes "
+                               f"(>= {th['pageout_start_mib_per_min']:g} MiB/min)")
     if load is None:
         reasons.append("load average not measurable")
     elif load >= th["load_max"]:
@@ -265,6 +283,7 @@ def check_start(sample, history, th, timeout_s, now_local=None) -> dict:
     if overlaps_quiet_window(now_local, timeout_s, th):
         reasons.append(f"window {th['quiet_start']}-{th['quiet_end']} (the job could still run then)")
     measured = {k: sample.get(k) for k in ("disk_free_gb", "mem_free_pct", "swap_used_mb", "load1", "pageouts")}
+    measured["pageout_mib_per_min"] = round(rate, 4) if rate is not None else None
     return {"ok": not reasons, "reasons": reasons, "measured": measured,
             "checked": datetime.fromtimestamp(sample["t"]).strftime("%Y-%m-%dT%H:%M:%S")}
 

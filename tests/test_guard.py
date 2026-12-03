@@ -41,7 +41,8 @@ def test_defaults_are_the_design_values():
     assert problems == []
     assert (th["disk_start_gb"], th["disk_stop_gb"]) == (38.0, 36.0)
     assert (th["mem_free_start_pct"], th["mem_free_stop_pct"]) == (25.0, 15.0)
-    assert th["load_max"] == 8.0 and th["pageout_quiet_s"] == 300
+    assert th["load_max"] == 8.0 and th["pageout_quiet_s"] == 300 and th["pageout_ref_max_age_s"] == 1800
+    assert th["pageout_start_mib_per_min"] == 1.0 and th["pageout_stop_mib_per_min"] == 16.0
     assert th["swap_growth_stop_mb"] == 256.0 and th["sentinel_interval_s"] == 30
     assert (th["quiet_start"], th["quiet_end"]) == ("03:15", "06:30")
 
@@ -56,6 +57,13 @@ def test_threshold_overrides_are_validated():
     assert (th["disk_start_gb"], th["disk_stop_gb"]) == (38.0, 36.0) and problems
     th, problems = guard.thresholds("junk")
     assert th == guard.DEFAULTS and problems
+    # the start rate never above the sentinel's stop rate, the reference window never empty
+    th, problems = guard.thresholds({"pageout_start_mib_per_min": 20})
+    assert (th["pageout_start_mib_per_min"], th["pageout_stop_mib_per_min"]) == (1.0, 16.0) and problems
+    th, problems = guard.thresholds({"pageout_quiet_s": 3600})
+    assert (th["pageout_quiet_s"], th["pageout_ref_max_age_s"]) == (300, 1800) and problems
+    th, problems = guard.thresholds({"pageout_start_mib_per_min": 4})
+    assert th["pageout_start_mib_per_min"] == 4.0 and problems == []
 
 
 class FakeRunner:
@@ -109,15 +117,39 @@ def test_start_gate_passes_and_each_rule_blocks(tmp_path):
         (sample(disk=37.9), "free disk 37.9 GB < 38 GB"),
         (sample(mem=24), "free memory 24% < 25%"),
         (sample(load=8.0), "load 8 >= 8"),
-        (sample(outs=501), "1 pageouts in the last 7 minutes"),
+        (sample(outs=2500), "pageouts 1.17 MiB/min over the last 7 minutes (>= 1 MiB/min)"),   # 2000 pages in 400 s
+        (sample(page=None), "page size not measurable (vm_stat)"),
         (sample(disk=None), "free disk not measurable"),
         (sample(mem=None), "free memory not measurable (memory_pressure)"),
     ]
     for s, reason in cases:
         r = guard.check_start(s, h, th, 3600, now_local=NOON)
         assert not r["ok"] and r["reasons"] == [reason], r
-    # swap used is NOT a gate, however high
+    # swap used is NOT a gate, however high; a few pageouts are not either
     assert guard.check_start(sample(swap=1_900.0), h, th, 3600, now_local=NOON)["ok"]
+    assert guard.check_start(sample(outs=501), h, th, 3600, now_local=NOON)["ok"]
+
+
+def test_pageout_rate_on_both_sides_of_the_threshold(tmp_path):
+    th, _ = guard.thresholds()
+    h = history_with(tmp_path, sample(t=10_000.0 - 360, outs=500))      # 6 minutes ago
+    # 1 MiB/min over 6 minutes = 6 MiB = 1536 pages of 4 KiB
+    below = guard.check_start(sample(outs=500 + 1535), h, th, 3600, now_local=NOON)
+    assert below["ok"] and below["measured"]["pageout_mib_per_min"] == pytest.approx(0.9993, abs=1e-4)
+    at = guard.check_start(sample(outs=500 + 1536), h, th, 3600, now_local=NOON)
+    assert not at["ok"] and at["reasons"] == ["pageouts 1.00 MiB/min over the last 6 minutes (>= 1 MiB/min)"]
+    # what the server saw on 3 Dec 2026 (14 pages in 10 minutes, 72 % free memory) no longer blocks
+    h = history_with(tmp_path, sample(t=10_000.0 - 600, outs=500))
+    seen = guard.check_start(sample(outs=514, mem=72.0), h, th, 3600, now_local=NOON)
+    assert seen["ok"] and seen["measured"]["pageout_mib_per_min"] == pytest.approx(0.0055, abs=1e-4)
+    # 16 KiB pages (Apple silicon) count four times as much; the threshold comes from jobs.json
+    assert not guard.check_start(sample(outs=500 + 640, page=16384), h, th, 3600, now_local=NOON)["ok"]
+    strict, _ = guard.thresholds({"pageout_start_mib_per_min": 0.001})
+    assert not guard.check_start(sample(outs=514), h, strict, 3600, now_local=NOON)["ok"]
+    # unreadable counter: fail closed
+    r = guard.check_start(sample(outs=None), h, th, 3600, now_local=NOON)
+    assert not r["ok"] and r["reasons"] == ["pageouts not measurable (vm_stat)"]
+    assert r["measured"]["pageout_mib_per_min"] is None
 
 
 def test_pageout_reference_window(tmp_path):
@@ -130,9 +162,10 @@ def test_pageout_reference_window(tmp_path):
     # the counter went back (reboot): no usable reference either
     h = history_with(tmp_path, sample(t=10_000.0 - 600, outs=900))
     assert "next tick" in guard.check_start(sample(outs=10), h, th, 600, now_local=NOON)["reasons"][0]
-    # the NEWEST sample in range is the reference
-    h = history_with(tmp_path, sample(t=10_000.0 - 1200, outs=100), sample(t=10_000.0 - 600, outs=500))
-    assert guard.check_start(sample(outs=500), h, th, 600, now_local=NOON)["ok"]
+    # the NEWEST sample in range is the reference (the older one would give ~11.7 MiB/min)
+    h = history_with(tmp_path, sample(t=10_000.0 - 1200, outs=0), sample(t=10_000.0 - 600, outs=60_000))
+    r = guard.check_start(sample(outs=60_000), h, th, 600, now_local=NOON)
+    assert r["ok"] and r["measured"]["pageout_mib_per_min"] == 0
 
 
 def test_history_keeps_one_sample_a_minute_and_survives_a_tick(tmp_path):

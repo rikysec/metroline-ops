@@ -67,10 +67,14 @@ The server also runs another production service. The heavy jobs (and any one-sho
 never be the reason it slows down or runs out of disk, so `agent/guard.py` decides:
 
 * **start gate**, right before a heavy job: free disk ≥ 38 GB, system-wide free memory ≥ 25 % (`memory_pressure`),
-  no pageouts in the last 5 minutes (`vm_stat`, against a sample kept from an earlier tick), 1-minute load < 8, and
-  the job's whole window (now + timeout) outside 03:15–06:30 local time, the other service's night. A job that does
-  not pass waits for the next tick; the reasons go to the private status. Swap *used* is deliberately not a gate:
-  on macOS it does not shrink after a peak, and an absolute threshold would park the bake until the next reboot.
+  pageouts slower than 1 MiB/min (`pageout_start_mib_per_min`) over the last 5–30 minutes (`vm_stat`, against the
+  newest sample of an earlier tick at least 5 and at most 30 minutes old; without one the job waits), 1-minute
+  load < 8, and the job's whole window (now + timeout) outside 03:15–06:30 local time, the other service's night.
+  A job that does not pass waits for the next tick; the reasons (and the measured rate) go to the private status.
+  The pageout rule is a rate, not "none at all": on 3 December 2026 every heavy job waited on 14 pageouts (56 KB)
+  in 10 minutes with 72 % of the memory free, which on a shared Mac in daily use is the normal background.
+  Swap *used* is deliberately not a gate: on macOS it does not shrink after a peak, and an absolute threshold would
+  park the bake until the next reboot.
 * **sentinel**, every 30 s while a heavy job runs: swap grown by more than 256 MB since the start, pageouts faster
   than 16 MiB/min, free memory under 15 %, or free disk under 36 GB → SIGTERM to the job's process group, SIGKILL
   30 s later. The fleets resume per city, so a stop loses at most the city in progress.
@@ -224,10 +228,11 @@ Caddyfile (`public, max-age=86400` on every answer, 404s included, no `nosniff`)
 
 ## Tests
 
-`python3 -m pytest tests` (pytest, standard library otherwise): the guard (parsers of the macOS tools, gate, night
-window, pageout history, sentinel), the agent on a throw-away copy (public/private split, `DEPLOYED`, heavy jobs
-stopped by the sentinel, command inbox), the shipped `jobs.json`, the paths of every script and the pinned lock;
-a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps) and `health.py` against both Caddyfiles.
+`python3 -m pytest tests` (pytest, standard library otherwise): the guard (parsers of the macOS tools, gate, pageout
+rate on both sides of the threshold, night window, pageout history, sentinel), the agent on a throw-away copy
+(public/private split, `DEPLOYED`, heavy jobs stopped by the sentinel, command inbox), the shipped `jobs.json`, the
+paths of every script and the pinned lock; a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps)
+and `health.py` against both Caddyfiles.
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all).
