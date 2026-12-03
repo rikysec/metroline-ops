@@ -126,7 +126,9 @@ def test_public_status_has_no_machine_data_and_private_has_it_all(agent):
     (state / "ghsl_fleet_summary.json").write_text(json.dumps(
         {"baked": 120, "total": 1000, "last_note": "x", "recent_failures": {"a": "http://x"}}))
     (state / "poi_fleet_summary.json").write_text(json.dumps({"baked": 58, "total": 1000, "last_cities": ["a"]}))
-    (state / "health.json").write_text(json.dumps({"files": {"grid": 128, "terrain": 128, "poi": 66, "catalogue": True},
+    (state / "heritage_fleet_summary.json").write_text(json.dumps(
+        {"baked": 1000, "total": 1000, "last_note": "x", "recent_failures": {"a": "http://x"}, "queries": 3}))
+    (state / "health.json").write_text(json.dumps({"files": {"grid": 128, "terrain": 128, "poi": 66, "heritage": 1000, "catalogue": True},
                                                    "disk_free_gb": 51.2, "served_mb": 300.1}))
     (state / "layer_sources_summary.json").write_text(json.dumps(
         {"keptBytes": 7_900_000_000, "transientBytesNow": 600_000_000, "network24hBytes": 8_000_000_000,
@@ -140,8 +142,9 @@ def test_public_status_has_no_machine_data_and_private_has_it_all(agent):
     assert pub["schema"] == 2
     assert pub["jobs"] == {"ok_job": "ok", "fail_job": "ko"}
     assert pub["cities"] == {"grid_fleet": {"baked": 120, "total": 1000}, "poi_fleet": {"baked": 58, "total": 1000},
+                             "heritage_fleet": {"baked": 1000, "total": 1000},
                              "layer_sources": {"covered": 40, "pending": 957, "deferred": 3, "total": 1000},
-                             "served": {"grid": 128, "terrain": 128, "poi": 66}}
+                             "served": {"grid": 128, "terrain": 128, "poi": 66, "heritage": 1000}}
     for leak in (platform.node(), "hostname", "macos", "arch", "disk", "swap", "repo_sha", COMMIT[:7], "release",
                  str(agent.home), "load1", "mem_free", "Bytes", "kept", "lagos", "network"):
         assert leak not in pub_text, leak
@@ -374,7 +377,7 @@ def test_shipped_jobs_json():
     cfg = read(os.path.join(ROOT, "jobs.json"))
     assert ops.validate_jobs(cfg, repo=ROOT) == []
     jobs = {j["id"]: j for j in cfg["jobs"]}
-    assert [j["id"] for j in cfg["jobs"]] == ["health", "pinned_terrain", "poi_fleet", "grid_fleet", "layer_sources"]
+    assert [j["id"] for j in cfg["jobs"]] == ["health", "pinned_terrain", "heritage_fleet", "poi_fleet", "grid_fleet", "layer_sources"]
     assert jobs["health"]["every_minutes"] == 10 and not jobs["health"].get("heavy")
     assert jobs["pinned_terrain"]["every_minutes"] == 1440 and not jobs["pinned_terrain"].get("heavy")
     poi, grid = jobs["poi_fleet"], jobs["grid_fleet"]

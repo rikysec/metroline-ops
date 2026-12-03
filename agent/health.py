@@ -83,7 +83,8 @@ def main():
         out["files"] = {"grid": sum(n.startswith("grid_") and n.endswith(".json.gz") for n in names),
                         "terrain": sum(n.startswith("terrain_") and n.endswith(".json.gz") for n in names),
                         "poi": sum(n.startswith("poi_") and n.endswith(".json.gz") for n in names),
-                        "catalogue": "poi_cities.json" in names, "cities_json": "cities.json" in names}
+                        "heritage": sum(n.startswith("heritage_") and n.endswith(".json.gz") for n in names),
+                        "catalogue": "poi_cities.json" in names, "heritage_catalogue": "heritage_cities.json" in names, "cities_json": "cities.json" in names}
         out["served_mb"] = round(sum(os.path.getsize(os.path.join(DATA, n)) for n in names
                                      if os.path.isfile(os.path.join(DATA, n))) / 1e6, 1)
     except Exception as e:  # noqa: BLE001

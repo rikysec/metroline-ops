@@ -1,0 +1,21 @@
+Licence record of heritage_seed.json.gz (heritage layer of the 1000 cities, rule v2, snapshot 2026-12-03)
+
+USED
+  Wikidata (query.wikidata.org SPARQL): structured data is CC0 1.0 (public-domain dedication,
+  https://www.wikidata.org/wiki/Wikidata:Licensing). Fields used: item id, P625 coordinates, P1435 heritage designation
+  (item id), P31 instance-of (item id), P2046 area (normalised, m2), English labels of designation items and of World
+  Heritage items. Nothing was copied from Wikipedia text, Commons images or any national register's own website.
+  The seed and the files served from it are CC0-compatible; "contains Wikidata CC0 data" is courteous, not required.
+  Caveat: the underlying facts were imported from national registers by volunteers; coverage differs by country, and
+  coverage "none" means no register data in Wikidata, NOT "no heritage".
+
+NOT USED
+  UNESCO World Heritage Centre boundary / buffer-zone data (whc.unesco.org): the Centre states its own terms (UNESCO
+  copyright, free for non-commercial / educational reuse with attribution, shapefiles on request, no open licence).
+  Not downloaded, not read, not embedded. The list of World Heritage properties reaches the layer only through
+  Wikidata's CC0 statements (P1435 = Q9259).
+  OpenStreetMap / Overpass: not used (ODbL would make the derived layer share-alike).
+
+Refresh: fleet/heritage_fleet.py asks Wikidata only (generic project User-Agent, <= 20 requests a run, serial, 5 s apart).
+Origin of the seed: the round-3 heritage proxy (20 SPARQL requests, 3 December 2026), converted by
+fleet/heritage_convert.py; per-city shares counted on the grid geometry of the served grid_<id>.json.gz.

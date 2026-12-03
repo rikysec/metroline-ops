@@ -382,14 +382,15 @@ def _count(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
-def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, layer_summary=None) -> dict:
+def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, layer_summary=None,
+               heritage_summary=None) -> dict:
     """The PUBLIC status: times, counts and ok/ko — built from a whitelist, so nothing else can leak into it."""
     jobs = {}
     for jid, js in (jobs_state or {}).items():
         if isinstance(js, dict) and isinstance(js.get("last_rc"), int) and re.fullmatch(r"[a-z0-9_]{1,40}", str(jid)):
             jobs[str(jid)] = "ok" if js["last_rc"] == 0 else "ko"
     cities = {}
-    for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary)):
+    for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary), ("heritage_fleet", heritage_summary)):
         if isinstance(s, dict) and isinstance(s.get("baked"), int) and isinstance(s.get("total"), int):
             cities[key] = {"baked": s["baked"], "total": s["total"]}
     fleet = layer_summary.get("fleet") if isinstance(layer_summary, dict) else None
@@ -400,7 +401,7 @@ def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, l
                                    "deferred": counts["deferred"], "total": fleet["total"]}
     files = health.get("files") if isinstance(health, dict) else None
     if isinstance(files, dict):
-        served = {k: files[k] for k in ("grid", "terrain", "poi") if isinstance(files.get(k), int) and not isinstance(files.get(k), bool)}
+        served = {k: files[k] for k in ("grid", "terrain", "poi", "heritage") if isinstance(files.get(k), int) and not isinstance(files.get(k), bool)}
         if served:
             cities["served"] = served
     return {"schema": PUBLIC_SCHEMA, "tick": tick, "heartbeat": heartbeat, "cities": cities, "jobs": jobs}
@@ -422,6 +423,7 @@ class Status:
         self.priv["fleet"] = read_json(os.path.join(STATE, "poi_fleet_summary.json"), None)
         self.priv["grid_fleet"] = read_json(os.path.join(STATE, "ghsl_fleet_summary.json"), None)
         self.priv["layer_sources"] = read_json(os.path.join(STATE, "layer_sources_summary.json"), None)
+        self.priv["heritage_fleet"] = read_json(os.path.join(STATE, "heritage_fleet_summary.json"), None)
         self.priv["health"] = read_json(os.path.join(STATE, "health.json"), None)
 
     def publish(self):
@@ -432,7 +434,7 @@ class Status:
         os.makedirs(OPS_PUB, exist_ok=True)
         write_json_atomic(PUBLIC_STATUS, public_doc(self.tick, heartbeat, self.priv["jobs"], self.priv["fleet"],
                                                     self.priv["grid_fleet"], self.priv["health"],
-                                                    self.priv["layer_sources"]))
+                                                    self.priv["layer_sources"], self.priv["heritage_fleet"]))
 
 
 # ------------------------------------------------------------------------------------------------- guard glue

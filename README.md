@@ -54,6 +54,7 @@ Caddy, the tunnel or launchd, or reads a secret.
 |---|---|---|---|
 | `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`; file counts |
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
+| `heritage_fleet` | 1 day | no | `--budget-minutes 20 --max-cities 12 --max-queries 20 --refresh-days 180`: the heritage layer of the 1000 cities for the Pro cost engine (below): the shipped seed published without network when a file is missing, then a slow Wikidata refresh (≤ 20 SPARQL requests a run) |
 | `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use |
 | `grid_fleet` | 3 h (weekly once the initial bake is done) | yes | `--budget-minutes 45 --max-cities 60`; after a guard stop it may retry after 60 minutes |
 | `layer_sources` | 3 h | yes | `--fleet --budget-minutes 45 --budget-mb 2000 --net-cap-24h-mb 8000 --max-download-mb 1200 --max-active 12 --kept-cap-mb 8000`: open data for the next layers, fetched and clipped for the 8 launch cities, then the validation cities, then the top-1000 by rank, as far as the kept-cap and the disk admit (below); after a guard stop it may retry after 60 minutes |
@@ -261,12 +262,71 @@ default 60 kB/km², 63 at 40, 112 at 25 and 187 at 15 (OpenStreetMap density var
 (`bytesPerKm2`) settles it once 5 queue cities are covered; the admission follows it on its own. A larger catalogue
 needs free disk: every GB freed on the host is about 7–40 more cities.
 
+## The heritage layer (Pro construction costs)
+
+`fleet/heritage_fleet.py` serves, for every city of `cities_top1000.json`, the file the Pro cost engine reads to flag
+stations, shafts and running tunnel inside a heritage core: `heritage_<id>.json.gz` (gzip JSON, **median 0.3 KB, largest
+3.3 KB, 0.5 MB for the 1000 cities**) and the catalogue `heritage_cities.json`. Light job (no raster work): not `heavy`.
+
+```
+heritage_<id>.json.gz   {"format": "metroline-heritage/1", "schemaVersion": 1, "layer": "heritage-v2", "cityId",
+                         "generated": "2026-12-03T00:00:00Z" (the bake stamp), "bbox", "grid" (when shareBasis is grid),
+                         "coverage": "register" | "whs_only" | "none", "share_c3_A", "shareBasis": "grid" | "lattice100",
+                         "entries": [[lat, lon, radiusM, class], ...], "evidence", "source", "licence"}
+heritage_cities.json    {"schemaVersion", "layer", "stamp", "updated", "baked", "total", "source", "licence",
+                         "cities": [{"id", "generated" (null = no file yet), "coverage", "entries", "share_c3_A"}]}
+```
+
+* **Rule** (frozen with the layer, round-3 SPEC v2): a map cell is in the heritage core when its centre is within
+  `radiusM` of any entry. Tier A (`whs_core`, `whs_site`, `whs_part`, `dense_hi`, `wall`) is the heritage core, Tier B
+  (`dense`, `hdist`, `arch`) the broader fabric (the engine weights it by a parameter, 0 today, so every entry is kept).
+  `coverage` `none` means no register data in Wikidata (652 of the 1000 cities), NOT "no heritage": the engine then falls
+  back to its density prior (a `none` city can still carry a few entries).
+* **`share_c3_A`**: share of the central 3 km disc around the city centre inside a Tier-A entry, counted on the cell
+  centres of the city's `grid_<id>.json.gz` (`shareBasis` `grid`; `grid` repeats its geometry so the app can check the
+  file belongs to the grid it loaded), else on a 100 m lattice (`lattice100`, what the engine was calibrated with). The two
+  differ by at most 0.004 over the 1000 cities. The engine reads it only to scale the effect in cities whose register
+  lists every building (parameter `her_sat_ref`, 0 = off in v2.3.0).
+* **Seed.** `fleet/heritage_seed/heritage_seed.json.gz` (115 KB, committed; `LICENCE.txt` beside it) holds the 1000 cities
+  of the round-3 layer (Wikidata snapshot of 3 December 2026), converted by `fleet/heritage_convert.py` (a development
+  tool: `--round3 <heritage folder> --grids <folder with grid_<id>.json.gz>`; `--check-raw` replays the raw SPARQL answers
+  through `heritage_bake.py`: 998 of 1000 cities identical entry for entry, the other two differ by one float rounding in
+  a centroid). The job publishes the seed with no network: a city whose served file is missing is written from it with
+  the seed's bake stamp; a served file the state does not know is adopted with the stamp it carries and never
+  overwritten; a seed that is absent or unreadable publishes nothing.
+* **Refresh** (Wikidata only, CC0). Cities whose stamp is older than `--refresh-days` (180: the first ones are due in
+  June 2027), oldest first, at most `--max-cities` (12) per run, are rebuilt by `fleet/heritage_bake.py` (a standard-library
+  port of the round-3 builder): one `wikibase:box` union query per batch of cities (batches of about 3000 expected items,
+  a heavy city alone; no label service, optimizer hint first, the shape that took 25 dense cities in 58 s), the English labels
+  of the designation items not seen yet (cached 180 days), the World Heritage list and its areas (cached 60 days). **At most
+  `--max-queries` (20) SPARQL requests per run, retries included**; serial, 5 s apart, a generic project User-Agent
+  (`MetrolineHeritageBot/1.0 (+https://metroline.app)`), 429/5xx back off with Retry-After, **403 stops the run**, a failed
+  batch is halved, three failures in a row stop it. Steady state is about 2-3 requests a day. A rebuild that looks like an
+  outage is not published: an empty answer, a World Heritage list under 500 items, a `register` city that loses its register or
+  more than half of its weighted items; the old file stays and the city waits 30 days (`last_note` and the private
+  status say why).
+* **Catalogue and cache.** The app reads `heritage_cities.json` first. `layer` (the rule version: bumping it makes every client
+  refetch) and `stamp` (a hash of every city's `generated`; it changes exactly when any file changes) version the client's
+  cache; a city file is requested as `heritage_<id>.json.gz?v=<generated>` (same scheme as `poi_cities.json`), so a new bake
+  is a new CDN cache entry and nothing is purged. The catalogue is rewritten only when its content changes, and never
+  with fewer cities or fewer baked cities than the served one (exit 3, `--allow-catalogue-shrink` forces it).
+* **Licence.** Wikidata structured data is CC0 1.0; the files say so. UNESCO World Heritage Centre boundary / buffer data
+  (their own terms) and OpenStreetMap (ODbL) are not used: the World Heritage list reaches the layer only through
+  Wikidata's CC0 statements. See `fleet/heritage_seed/LICENCE.txt`.
+* **Status.** `heritage_fleet_summary.json` in the state folder (baked, sources seed/wikidata/adopted, queries of the last
+  run, failures); the public status carries `cities.heritage_fleet` `{baked, total}` and `cities.served.heritage` (file count).
+
+One-shot commands: `--only id,id` rebuilds those cities from Wikidata now (still capped at `--max-queries`),
+`--seed-only` publishes the seed and the catalogue without network, `--catalogue-only` rewrites the catalogue.
+
 ## Files the server publishes
 
 ```
 demand/poi_cities.json                 catalogue (compact JSON, ~200 KB): id, name, names, country, lat, lon, radiusKm,
                                        population, rank, generated (null = not baked yet), count, visitorsPerDay
 demand/poi_<id>.json.gz                one per baked city (schemaVersion 1)
+demand/heritage_cities.json            heritage catalogue (layer, stamp, per-city generated/coverage/share_c3_A), compact JSON, ~110 KB
+demand/heritage_<id>.json.gz           heritage layer of a city, 0.1-3.3 KB (schemaVersion 1, "The heritage layer" above)
 demand/cities.json                     GHSL catalogue (CityInfo): the 8 hand-baked cities + every city baked by the GHSL fleet
 demand/grid_<id>.json.gz, terrain_<id>.json.gz   one pair per baked city
 demand/_ops/status.json                public status: tick, heartbeat, counts, ok/ko per job
@@ -326,3 +386,9 @@ ends given up instead of downloaded again, a raw that never gets the time for it
 the extract cap it sets, co-clips stopping at the cap, Pelletier bounded and hashed once, a download across runs, the
 24-hour cap, a GHSL tile clipped for every admitted city whose cover is known, and `main --fleet` end to end. The
 agent's tests also cover the deletion of the layer sources' transient files below the start threshold.
+
+`tests/test_heritage.py` runs offline: `share_c3_A` on a grid and on the lattice, the file validator, the catalogue stamp,
+the label weights and the whole rule on synthetic SPARQL answers (independent of row order), the shipped seed (1000 cities,
+sizes, coverage counts, licence), the job (seed publication, idempotence, adoption, a lost file, the shrink guard, a broken
+seed), the refresh with a fake SPARQL client (query kinds and caps, caches, the outage guard, 403, retries counted, halving),
+the converter, the job as a subprocess and its entry in `jobs.json`.
