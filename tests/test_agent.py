@@ -126,6 +126,10 @@ def test_public_status_has_no_machine_data_and_private_has_it_all(agent):
     (state / "poi_fleet_summary.json").write_text(json.dumps({"baked": 58, "total": 1000, "last_cities": ["a"]}))
     (state / "health.json").write_text(json.dumps({"files": {"grid": 128, "terrain": 128, "poi": 66, "catalogue": True},
                                                    "disk_free_gb": 51.2, "served_mb": 300.1}))
+    (state / "layer_sources_summary.json").write_text(json.dumps(
+        {"keptBytes": 7_900_000_000, "transientBytesNow": 600_000_000, "network24hBytes": 8_000_000_000,
+         "fleet": {"counts": {"covered": 40, "pending": 957, "deferred": 3}, "total": 1000,
+                   "capNote": "kept-cap reached", "keptBytes": 7_900_000_000, "active": ["lagos"]}}))
     assert agent.main([]) == 0
 
     pub_text = (ops_pub / "status.json").read_text()
@@ -134,9 +138,10 @@ def test_public_status_has_no_machine_data_and_private_has_it_all(agent):
     assert pub["schema"] == 2
     assert pub["jobs"] == {"ok_job": "ok", "fail_job": "ko"}
     assert pub["cities"] == {"grid_fleet": {"baked": 120, "total": 1000}, "poi_fleet": {"baked": 58, "total": 1000},
+                             "layer_sources": {"covered": 40, "pending": 957, "deferred": 3, "total": 1000},
                              "served": {"grid": 128, "terrain": 128, "poi": 66}}
     for leak in (platform.node(), "hostname", "macos", "arch", "disk", "swap", "repo_sha", COMMIT[:7], "release",
-                 str(agent.home), "load1", "mem_free"):
+                 str(agent.home), "load1", "mem_free", "Bytes", "kept", "lagos", "network"):
         assert leak not in pub_text, leak
     # the old public log tails are gone
     assert not (ops_pub / "log.txt").exists() and not (ops_pub / "jobs").exists()
@@ -149,6 +154,7 @@ def test_public_status_has_no_machine_data_and_private_has_it_all(agent):
     assert priv["guard"]["thresholds"]["disk_start_gb"] == 38.0
     assert priv["jobs"]["fail_job"]["status"] == "failed (rc 3)" and "failing on purpose" in priv["jobs"]["fail_job"]["tail"]
     assert priv["grid_fleet"]["recent_failures"] == {"a": "http://x"}      # the full summaries stay private
+    assert priv["layer_sources"]["fleet"]["capNote"] == "kept-cap reached"
     assert priv["heartbeat"] >= priv["tick"]
     # logs stay in the private state
     assert "ok job ran" in (state / "job_ok_job.log").read_text()
@@ -308,6 +314,16 @@ def test_public_doc_is_a_whitelist():
                          {"files": {"grid": 3, "terrain": True, "poi": 4, "extra": 5}, "disk_free_gb": 9})
     assert doc == {"schema": 2, "tick": "t", "heartbeat": "h", "jobs": {"a": "ok", "c": "ko"},
                    "cities": {"poi_fleet": {"baked": 1, "total": 2}, "served": {"grid": 3, "poi": 4}}}
+    # the layer sources fleet: counts only, whatever else its summary carries
+    layers = {"keptBytes": 5, "transientBytesNow": 7, "cities": {"x": {}}, "waiting": {"r": ["x/osm"]},
+              "fleet": {"counts": {"covered": 12, "pending": 980, "deferred": 3}, "total": 995, "keptBytes": 9,
+                        "capNote": "kept-cap reached: 7.9 GB", "active": ["x"], "notes": ["n"]}}
+    doc = ops.public_doc("t", "h", {}, None, None, None, layers)
+    assert doc["cities"] == {"layer_sources": {"covered": 12, "pending": 980, "deferred": 3, "total": 995}}
+    for bad in ({"fleet": {"counts": {"covered": "12", "pending": 1, "deferred": 0}, "total": 13}},
+                {"fleet": {"counts": {"covered": True, "pending": 1, "deferred": 0}, "total": 2}},
+                {"fleet": {"counts": {"covered": 1, "pending": 1}, "total": 2}}, {"fleet": None}, "junk", None):
+        assert ops.public_doc("t", "h", {}, None, None, None, bad)["cities"] == {}
     sys.modules.pop("ops_agent", None)
 
 
@@ -340,10 +356,19 @@ def test_shipped_jobs_json():
     # Overpass: two runs a day of at most 35 cities stay under 100 queries a day
     assert 24 * 60 / poi["every_minutes"] * 35 <= 100
     layers = jobs["layer_sources"]
-    assert layers["heavy"] is True and layers["every_minutes"] >= 360 and layers["timeout_minutes"] > 45
-    assert layers["cmd"][1:] == ["fleet/layer_sources.py", "--budget-minutes", "45", "--budget-mb", "2000",
-                                 "--max-download-mb", "1024"]
+    assert layers["heavy"] is True and layers["every_minutes"] == 180 and layers["guard_retry_minutes"] == 60
+    assert layers["cmd"][1:] == ["fleet/layer_sources.py", "--fleet", "--budget-minutes", "45", "--budget-mb", "2000",
+                                 "--net-cap-24h-mb", "8000", "--max-download-mb", "1200", "--max-active", "12",
+                                 "--kept-cap-mb", "8000"]
+    opts = dict(zip(layers["cmd"][3::2], (float(x) for x in layers["cmd"][4::2])))
+    assert layers["timeout_minutes"] >= opts["--budget-minutes"] + 10            # room for the reports after the budget
+    assert opts["--max-download-mb"] <= opts["--budget-mb"] <= opts["--net-cap-24h-mb"]
+    # the largest extract allowed is clipped within one run (2 s per MB, the clip reserve of layer_sources.py)
+    assert 2.0 * opts["--max-download-mb"] <= opts["--budget-minutes"] * 60
+    # a run stays under an hour: the guard checks its whole window (now + timeout) against 03:15-06:30
+    assert layers["timeout_minutes"] <= 60
     assert "fleet/layer_sources.py" in ops.HEAVY_SCRIPTS
+    assert "guard" not in cfg                                                     # the defaults, no override
     sys.modules.pop("ops_agent", None)
 
 

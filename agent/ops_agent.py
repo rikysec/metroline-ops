@@ -14,7 +14,8 @@ repository runs nothing until it is deployed. Each tick:
      them under memory or disk pressure. Every job runs under `taskpolicy -b` at nice 15.
   3. Publishes two status files:
         <data>/_ops/status.json        PUBLIC, served as /demand/_ops/status.json (no-store): tick and heartbeat
-                                        times, counts of baked/served cities, ok/ko per job. Nothing about the machine.
+                                        times, counts of baked/served cities and of the cities whose layer sources
+                                        are covered, ok/ko per job. Nothing about the machine.
         <state>/private_status.json    PRIVATE (read over ssh): deployed commit, launch, machine, guard decisions,
                                         jobs, commands, errors, fleet summaries, health.
      Logs (agent.log, job_<id>.log) stay in <state>; none is served.
@@ -339,7 +340,11 @@ def host_info(sample: dict) -> dict:
     return info
 
 
-def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health) -> dict:
+def _count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, layer_summary=None) -> dict:
     """The PUBLIC status: times, counts and ok/ko — built from a whitelist, so nothing else can leak into it."""
     jobs = {}
     for jid, js in (jobs_state or {}).items():
@@ -349,6 +354,12 @@ def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health) -
     for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary)):
         if isinstance(s, dict) and isinstance(s.get("baked"), int) and isinstance(s.get("total"), int):
             cities[key] = {"baked": s["baked"], "total": s["total"]}
+    fleet = layer_summary.get("fleet") if isinstance(layer_summary, dict) else None
+    counts = fleet.get("counts") if isinstance(fleet, dict) else None
+    if isinstance(counts, dict) and _count(fleet.get("total")) and \
+            all(_count(counts.get(k)) for k in ("covered", "pending", "deferred")):
+        cities["layer_sources"] = {"covered": counts["covered"], "pending": counts["pending"],
+                                   "deferred": counts["deferred"], "total": fleet["total"]}
     files = health.get("files") if isinstance(health, dict) else None
     if isinstance(files, dict):
         served = {k: files[k] for k in ("grid", "terrain", "poi") if isinstance(files.get(k), int) and not isinstance(files.get(k), bool)}
@@ -382,7 +393,8 @@ class Status:
         write_json_atomic(PRIVATE_STATUS, self.priv)
         os.makedirs(OPS_PUB, exist_ok=True)
         write_json_atomic(PUBLIC_STATUS, public_doc(self.tick, heartbeat, self.priv["jobs"], self.priv["fleet"],
-                                                    self.priv["grid_fleet"], self.priv["health"]))
+                                                    self.priv["grid_fleet"], self.priv["health"],
+                                                    self.priv["layer_sources"]))
 
 
 # ------------------------------------------------------------------------------------------------- guard glue
