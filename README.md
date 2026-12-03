@@ -56,7 +56,7 @@ Caddy, the tunnel or launchd, or reads a secret.
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
 | `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use |
 | `grid_fleet` | 3 h (weekly once the initial bake is done) | yes | `--budget-minutes 45 --max-cities 60`; after a guard stop it may retry after 60 minutes |
-| `layer_sources` | 6 h | yes | `--budget-minutes 45 --budget-mb 2000 --max-download-mb 1024`: open data for the next layers, fetched and clipped to the 8 launch cities (below); a few runs to complete, then only the 90-day OpenStreetMap refresh; after a guard stop it may retry after 60 minutes |
+| `layer_sources` | 3 h | yes | `--fleet --budget-minutes 45 --budget-mb 2000 --net-cap-24h-mb 8000 --max-download-mb 1200 --max-active 12 --kept-cap-mb 8000`: open data for the next layers, fetched and clipped for the 8 launch cities, then the validation cities, then the top-1000 by rank (below); after a guard stop it may retry after 60 minutes |
 
 Every job (and every one-shot command) runs under `taskpolicy -b` (background CPU, I/O and network) at nice 15.
 To change a cadence or a budget: edit `jobs.json`, commit, deploy.
@@ -87,8 +87,9 @@ The disk thresholds are ordered: background jobs stop at 36 GB, before the Metro
 
 * **Public**, `https://data.metroline.app/demand/_ops/status.json` (served with `no-store`): `schema`, `tick`,
   `heartbeat` (refreshed every 5 minutes even during a long job: older than 30 minutes means the server or the
-  agent is down), `cities` (baked/total per fleet, served file counts) and `jobs` (`ok`/`ko` of the last run per
-  job). Nothing about the machine: no host name, OS version, architecture, disk, memory or swap.
+  agent is down), `cities` (baked/total per fleet, served file counts, and for the layer sources
+  `{"covered", "pending", "deferred", "total"}`) and `jobs` (`ok`/`ko` of the last run per job). Nothing about the
+  machine: no host name, OS version, architecture, disk, memory or swap; no byte counts.
   `curl -s "https://data.metroline.app/demand/_ops/status.json?t=$(date +%s)" | python3 -m json.tool`
 * **Private**, `~/mtld/state/private_status.json` on the server, read over ssh (`deploy-dati.sh --controllo`):
   deployed commit and release, launch, machine facts, guard thresholds and decisions, full job states with output
@@ -151,7 +152,8 @@ the served `grid_<id>.json.gz`) and publishes it atomically when missing or diff
 ## Layer sources (fetch and clip only)
 
 `fleet/layer_sources.py` prepares the inputs of the next per-city layers (terrain v2, `built_`, `infra_`, `rail_`,
-`ground_`) for the 8 launch cities of `fleet/cities.pinned.json` (`--cities` takes any list with the same shape). It
+`ground_`): with `--fleet` (the job) for a queue of cities (below), otherwise for the cities of `--cities` (default the
+8 launch cities of `fleet/cities.pinned.json`). It
 only downloads and clips: nothing is baked onto the game grid and nothing goes to the served folder. Everything lands
 in `~/mtld/state/layer_src/<city>/`, cut to the city bbox + 3 km, in each source's own grid (no resampling), with a
 `sources.json` manifest per city (URL, exact licence, version or date, bytes downloaded, checksums, attribution, and
@@ -168,17 +170,67 @@ summary (`layer_sources_summary.json`) into the private status.
 | Pelletier et al. sediment thickness (ORNL DAAC 1304) | **not fetched**: NASA Earthdata login. GeoTIFFs placed in `layer_src/_owner/pelletier/` are clipped | NASA EOSDIS open data, cite the DOI | — |
 
 Limits: a download starts only if the free disk stays above the guard's start threshold plus twice the file
-(39.2 GB for the largest extract); 1 GB per file, 2 GB of network per run (remote windows charged as whole uncompressed
-blocks); `.part` files resume with Range; 429/5xx back off; the User-Agent names the project only. A verified raw
+(40.4 GB for a 1.2 GB extract); 1.2 GB per file, 2 GB of network per run and 8 GB over any 24 hours across runs
+(`layer_src/_net.json`; remote windows charged as whole uncompressed blocks, an upper bound); `.part` files resume
+with Range; 429/5xx back off; the User-Agent names the project only. A verified raw
 extract is deleted once clipped (or when it fails its size/md5 check): an interruption (deadline, guard stop, deploy
 restart) or a failed clip keeps it for the next run, a day at most, and the `.part` files of every unfinished city
 stay even when a run cannot plan it (Geofabrik busy). A source that fails is retried after 6 h, then 24 h, then every
 72 h while it keeps failing. A window tile counts as absent (open sea) only when its server answers 404: GDAL reports
 an outage as "does not exist" too, and that stays an error, retried. Peak transient disk ≈ 0.7 GB (one raw extract
 and its clips; more only while a raw waits for its clip, always under the disk gate); kept ≈ 0.3 GB for the 8
-cities. `--plan` only looks (index and HEAD
-requests) and prints what a run would fetch. The OSM clip needs `osmium` (pyosmium 4.3.2, pinned with its
-dependencies in `fleet/requirements-fleet.txt`); without it, or without rasterio, the sources wait and the run says so.
+cities. `--plan` only looks (index and HEAD requests) and prints what a run would fetch. The OSM clip needs `osmium`
+(pyosmium 4.3.2, pinned with its dependencies in `fleet/requirements-fleet.txt`); without it, or without rasterio, the
+sources wait and the run says so.
+
+### The fleet (`--fleet`)
+
+**Queue.** The 8 pinned cities (their own boxes), then the 97 validation cities of `fleet/layer_priority.json` (ids of
+`cities_top1000.json` with a station-ridership or a real line-cost record in the calibration sets of 3 December 2026:
+20 with both, 16 ridership only, 61 cost only; the pinned ones are not repeated), then `cities_top1000.json` by rank.
+A city is **covered** when every source but Pelletier is clipped, recorded in its `sources.json` and present with its
+recorded size; its files are checked by sha256 when it becomes covered and again in rotation (512 MB a run; a file that
+differs is removed and fetched again).
+
+**A run** works on the pinned cities (their 90-day OpenStreetMap refresh) and on 12 cities not covered yet: those whose
+OpenStreetMap is already clipped first (they need only the cheap sources), then queue order. Before anything is
+fetched for a new city its OpenStreetMap cover is planned (index and extract sizes cached a week, HEAD only): a city
+that no extract under 1.2 GB covers is **deferred** with the reason and its place goes to the next one; it is planned
+again after 30 days or when `--max-download-mb` grows. Measured on 3 December 2026 against the Geofabrik index (310
+extracts asked by HEAD): at 1.2 GB 3 of the 1000 cities are deferred (Chicago, Xiamen, Lomé: their boxes reach open
+water that only `us-midwest` 2.5 GB, `asia` or `africa` cover); at 1 GB it would be 9 (Montreal, Stockholm,
+Copenhagen, Ottawa, Gothenburg, Quebec added: `quebec` 1170 MB, `sweden` 1057 MB).
+
+**Batches.** An extract is downloaded once and clipped for every admitted city it covers entirely, not only the 12 of
+the run, at most 8 cities per pass over the file and at most 50 M node ids held for their boxes (≈ 400 MB; the last
+ones are postponed to another pass over the same file). It is deleted when no admitted city needs it. A raw extract
+waiting for its clip (the run ended, the guard stopped it) is clipped first in the next run, with the whole budget,
+and no other extract is downloaded meanwhile; a pass that does not end halves the next one, five such passes give
+the extract up (back-off). In `--fleet` an extract download may start with less network left than its size (at least
+128 MB) and resumes from its `.part` in the next run. A GHSL tile is clipped for every admitted city it touches.
+
+**Kept-cap.** The clipped sources kept (every city folder) stay under 8 GB: the queue is admitted only as far as the
+bytes kept plus, for every admitted city not covered yet, what it still needs to reach the average size of a covered
+city (40 MB until 5 cities are covered, then measured) fit the cap. When the next city does not fit no new city is
+started; the run summary and the coverage manifest say so (`capReached`, `capNote`). Raising the cap needs disk: with
+51 GB free, 8 GB kept leaves 43 GB, above the 40.4 GB the largest extract needs to start.
+
+**Refresh.** OpenStreetMap of the pinned cities every 90 days; the other covered cities are not refreshed until the
+layers are baked (the coverage manifest records their dates and the extract each one came from).
+
+**Status.** `layer_src/coverage.json` (private): per city covered / pending (in progress, queued, beyond the
+kept-cap) / deferred and why, bytes kept, date covered and verified, extracts used, refresh rule. The run summary
+carries the counts, the kept bytes, the cap note and the network of the last 24 hours; the public status only
+`covered`, `pending`, `deferred` and `total`.
+
+**Expected pace** (3 December 2026, extract sizes by HEAD, 8 GB of network a day, ≥ 4 runs a day let through by the
+guard). Network as charged, windows counted as whole uncompressed blocks: the priority list ≈ 51 GB (windows 13.5,
+GHSL 54 tile locations 7.4, OpenStreetMap 87 extracts 29.8, largest 1170 MB) and ≈ 17 h of clipping at 2 s/MB:
+about a week; positions 9–200 ≈ 78 GB (10 days), 9–300 ≈ 95 GB (12 days). Fewer runs a day stretch it in proportion
+(3 a day: 6 GB/day). The 8 GB kept-cap binds first: the queue's boxes average 2200–2500 km² (the pinned 677 km²), so
+at 15–55 kB/km² of clips (the 0.3 GB of the pinned cities is ≈ 55; OpenStreetMap density varies a lot) 8 GB holds
+about 215 to 53 cities, around the end of the priority list. The summary's measured average (`averageCityBytes`)
+settles it after the first covered cities; the admission follows it on its own.
 
 ## Files the server publishes
 
@@ -235,4 +287,8 @@ paths of every script and the pinned lock; a seeded folder (adoption, bake-versi
 and `health.py` against both Caddyfiles.
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
-are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all).
+are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use
+stand-ins for both clips, so they run everywhere: queue order, the shipped priority list, coverage and its sha256
+check, kept-cap admission, the run's cities, refresh, deferral and its recheck, one download clipped for every
+admitted city (several passes), postponed passes, a raw waiting for its clip, a download across runs, the 24-hour
+cap, a GHSL tile clipped for every admitted city, and `main --fleet` end to end.
