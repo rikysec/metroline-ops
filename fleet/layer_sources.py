@@ -35,16 +35,21 @@ FLEET (--fleet): the cities come from a queue instead of one list: the 8 pinned 
 cities of the cost and ridership models (fleet/layer_priority.json), then fleet/cities_top1000.json by rank. A city is
 COVERED when every source this job can fetch (all but Pelletier) is clipped, recorded in its sources.json and present
 with its recorded size (sha256 checked when it becomes covered, and again in rotation). Each run works on the pinned
-cities and on at most --max-active cities not covered yet (those whose OpenStreetMap is already clipped first, then
-queue order). The kept clipped sources (every <city>/ folder) stay under --kept-cap-mb: the queue is admitted only as
-far as the bytes kept plus the expected size of every admitted unfinished city (the measured average of the covered
-cities) fit the cap; when the next city does not fit, no new city is started and the status says so. Batches: a
-Geofabrik extract is downloaded once and clipped, a few cities per pass over the same file, for every admitted city it
-covers entirely (the raw file is deleted when none is left; a raw waiting for its clip is clipped first in the next
-run and no other extract is downloaded meanwhile); a GHSL tile is clipped for every admitted city it touches. A city
-whose cheapest cover needs an extract above --max-download-mb (or that no extract covers) is DEFERRED, with the
-reason, and planned again after 30 days or when the cap grows. Refresh: OpenStreetMap of the pinned cities every
---refresh-days; the other covered cities are not refreshed until the layers are baked (their dates are recorded).
+cities and on at most --max-active cities not covered yet that have a source due now (validation cities before the
+others; within a tier those whose OpenStreetMap is already clipped first, then queue order). The kept clipped sources
+(every <city>/ folder) stay under --kept-cap-mb: a city not started yet is admitted, in queue order, only while the
+bytes kept plus what every admitted unfinished city still needs (its clip box area times the kept bytes per km² of the
+covered cities) fit the cap, and while that growth leaves the disk 4 GB above the guard's start threshold with the
+transient files at their ceiling; from the first city that does not fit no new city is started and the status says
+why. A city already started is always admitted and finished. Batches: a Geofabrik extract is downloaded once and
+clipped, a few cities per pass over the same file, for every admitted city it covers entirely (the raw file is
+deleted when none is left; a raw waiting for its clip is clipped first in the next run, and one extract at most is on
+disk at a time); a GHSL tile is clipped for every admitted city it touches whose OpenStreetMap cover is known. A city
+whose cheapest cover needs an extract above the cap (or that no extract covers) is DEFERRED, with the reason, and
+planned again after 30 days or when the cap grows. The cap is --max-download-mb, lowered so that a clip at the speed
+measured here fits the run (ClipLog); an extract whose clip still does not end is given up for 30 days instead of
+being downloaded again and again. Refresh: OpenStreetMap of the pinned cities every --refresh-days; the other covered
+cities are not refreshed until the layers are baked (their dates are recorded).
 The coverage manifest is <state>/layer_src/coverage.json (per city: covered / pending / deferred and why, bytes kept,
 dates, extracts used); the run summary carries the counts, which the agent publishes (counts only).
 
@@ -107,6 +112,7 @@ OWNER_DIR = os.path.join(ROOT, "_owner")      # files only the owner can fetch (
 CATALOGUE = os.path.join(ROOT, "sources.json")
 COVERAGE_FILE = os.path.join(ROOT, "coverage.json")       # --fleet: the coverage manifest (private)
 NET_LEDGER = os.path.join(ROOT, "_net.json")               # network bytes of the last 24 hours (rolling cap)
+CLIP_FILE = os.path.join(ROOT, "_clip.json")               # OSM clip passes (speed), passes cut, extracts given up
 SIZES_FILE = os.path.join(INDEX_DIR, "extract-sizes.json")  # extract sizes resolved by HEAD (a week)
 SUMMARY_FILE = os.path.join(STATE, "layer_sources_summary.json")
 LOCK_FILE = os.path.join(ROOT, ".lock")
@@ -123,27 +129,39 @@ INDEX_URL = GEOFABRIK + "index-v1.json"
 INDEX_MAX_BYTES = 20 * MB
 INDEX_MAX_AGE_S = 7 * 86400
 SMALL_MAX_BYTES = 64 * 1024          # .md5 files
-TILE_CACHE_MAX_BYTES = 1024 * MB
+TILE_CACHE_MAX_BYTES = 512 * MB      # GHSL tiles (BUILT-S/H: ≤ 79 MB each) while a pending city needs them
 RETRY_CODES = (429, 500, 502, 503, 504)
 ERROR_RETRY_S = 6 * 3600             # a source that failed is tried again after this long ...
 ERROR_BACKOFF = (1, 4, 12)           # ... times this, by consecutive failures: 6 h, 24 h, then every 72 h
 DISK_RECHECK_BYTES = 256 * MB        # during a download, free disk is checked again every this many bytes
 WINDOW_HEADER_BYTES = 64 * 1024      # charged per remote raster opened (headers, IFDs, chunk index)
 CLIP_RESERVE_S = 8 * 60              # an OSM clip is not started with less than this left (it would be cut) ...
-CLIP_S_PER_MB = 2.0                  # ... or than 2 s per MB of extract (measured 0.6 s/MB on Apple silicon, Intel at
-                                     # background priority assumed 3x slower)
+CLIP_S_PER_MB = 2.0                  # ... or than 2 s per MB of extract until passes here measured it (0.6 s/MB on
+                                     # Apple silicon, Intel at background priority assumed 3x slower): ClipLog
+CLIP_SPEED_SAMPLES = 8               # the speed is the slowest of the last passes over extracts of at least ...
+CLIP_SPEED_MIN_BYTES = 100 * MB      # ... this size (a small file's fixed costs would inflate it) ...
+CLIP_SPEED_MARGIN = 1.25             # ... with this margin; a pass cut by the deadline counts as a lower bound
+CLIP_OVERHEAD_S = 5 * 60             # a run's time that is not the clip (planning, checks): an extract is planned only
+                                     # if its clip at the measured speed fits the run budget less this
 SIZES_MAX_AGE_S = 7 * 86400          # an extract size learnt by HEAD is reused this long for planning
 NET_WINDOW_S = 86400                 # the rolling network cap counts this far back ...
 NET_FLUSH_BYTES = 64 * MB            # ... from entries written every this many bytes (a killed run loses less)
 PARTIAL_MIN_BYTES = 128 * MB         # --fleet: an extract download may advance by this much at least, then resume
-DEFAULT_CITY_BYTES = 40 * MB         # --fleet: kept bytes expected per city until enough covered cities measure it
+DEFAULT_BYTES_PER_KM2 = 60_000       # --fleet: kept bytes expected per km² of clip box until covered cities measure it
+                                     # (≈ 0.3 GB over the 5400 km² of the 8 pinned clip boxes: 55 kB/km²)
 MEASURED_MIN_CITIES = 5
+DISK_RESERVE_GB = 4.0                # --fleet: a new city starts only if the disk stays this far above the guard's start
+                                     # threshold once the admitted cities are complete and the transient files at most
 CLIP_MAX_TARGETS = 8                 # cities clipped in one pass over an extract ...
 CLIP_MAX_NODE_IDS = 50_000_000       # ... holding at most this many node ids of their boxes (400 MB): the last ones
                                      # are postponed to another pass over the same file
-CLIP_MAX_ATTEMPTS = 5                # clip passes over one raw extract that did not end, before it is given up
+CLIP_MAX_ATTEMPTS = 5                # clip passes over one extract that did not end (or runs that had no time left for
+                                     # a raw waiting from an earlier run) before the extract is given up ...
+GIVE_UP_S = 30 * 86400               # ... and not planned again for this long, or until the run budget grows
 DEFER_RECHECK_S = 30 * 86400         # a deferred city is planned again after this long, or when the cap grows
 VERIFY_BYTES_PER_RUN = 512 * MB      # --fleet: sha256 re-check of the covered cities verified longest ago
+PELLETIER_CO_CLIPS = 48              # --fleet: admitted cities beyond the run's clipped from the owner's files per run
+TIER_ORDER = {"pinned": 0, "priority": 1, "rank": 2}
 
 JRC = "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL"
 DEM_URL = ("https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_{lat}_00_{lon}_00_DEM/"
@@ -289,6 +307,11 @@ class Deferred(Exception):
     """Not now (budget, deadline, disk, cap, missing library): the next run tries again. Not an error."""
 
 
+class GivenUp(Deferred):
+    """An extract whose clip never ends here (ClipLog): its cities wait (no error back-off, which would only lead to
+    downloading it again) and the extract is left out of the plans for GIVE_UP_S."""
+
+
 class SourceError(Exception):
     """The source answered with something wrong (checksum, size, format): recorded, retried after ERROR_RETRY_S."""
 
@@ -360,6 +383,12 @@ def expand_bbox(bbox, km):
     dlon = km / (111.32 * max(0.05, math.cos(math.radians((s + n) / 2))))
     return [round(max(-90.0, s - dlat), 6), round(max(-180.0, w - dlon), 6),
             round(min(90.0, n + dlat), 6), round(min(180.0, e + dlon), 6)]
+
+
+def box_area_km2(bbox):
+    """Area of a [s, w, n, e] box in km² (longitude scaled at the mid latitude, as expand_bbox)."""
+    s, w, n, e = (float(x) for x in bbox)
+    return max(0.0, (n - s) * 111.32) * max(0.0, (e - w) * 111.32 * max(0.05, math.cos(math.radians((s + n) / 2))))
 
 
 def bbox_points(bbox, step_km=POINT_STEP_KM):
@@ -585,10 +614,11 @@ class Limits:
     rolling 24-hour cap. `free_bytes`, `clock` and `sleep` are injectable for tests."""
 
     def __init__(self, budget_bytes, deadline, cap_bytes, th, free_bytes=None, clock=time.time, sleep=time.sleep,
-                 disk_path=None, ledger=None):
+                 disk_path=None, ledger=None, run_s=None):
         self.budget = int(budget_bytes)
         self.used = 0
         self.deadline = deadline
+        self.run_s = run_s                 # the run's whole time budget (seconds), when known
         self.cap = int(cap_bytes)
         self.th = th
         path = disk_path or ROOT
@@ -1281,9 +1311,93 @@ def clip_osm(raw, targets, deadline=None, max_ids=CLIP_MAX_NODE_IDS):
     return out
 
 
+class ClipLog:
+    """<root>/_clip.json: the OSM clip passes of the last runs (the speed of a clip here, in seconds per MB of
+    extract), the passes over each extract that did not end, and the extracts given up. Counted by extract id, not by
+    raw file, so a count survives a new download of the same extract. A pass that does not end (the deadline, the
+    guard's SIGTERM, out of memory), or a run that has no time left for a raw waiting from an earlier run, counts one;
+    a pass that ends resets it. After CLIP_MAX_ATTEMPTS the extract is given up: left out of every plan for GIVE_UP_S
+    or until the run budget grows (its cities wait or are deferred, never downloaded again in a loop)."""
+
+    def __init__(self):
+        doc = read_json(CLIP_FILE, {})
+        doc = doc if isinstance(doc, dict) else {}
+        rows = doc.get("passes")
+        self.passes = [p for p in rows if isinstance(p, dict) and isinstance(p.get("sPerMb"), (int, float))
+                       and p["sPerMb"] > 0] if isinstance(rows, list) else []
+        cuts, given = doc.get("cuts"), doc.get("givenUp")
+        self.cuts = {k: v for k, v in cuts.items() if isinstance(v, dict) and isinstance(v.get("cut"), int)} \
+            if isinstance(cuts, dict) else {}
+        self.given = {k: v for k, v in given.items() if isinstance(v, dict)} if isinstance(given, dict) else {}
+
+    def save(self):
+        now = time.time()
+        self.given = {k: v for k, v in self.given.items() if now - (parse_iso(v.get("at") or "") or 0) <= GIVE_UP_S}
+        try:
+            write_json_atomic(CLIP_FILE, {"passes": self.passes[-4 * CLIP_SPEED_SAMPLES:], "cuts": self.cuts,
+                                          "givenUp": self.given})
+        except OSError:
+            pass
+
+    def s_per_mb(self):
+        """Seconds per MB of extract a clip pass takes here: the slowest of the last CLIP_SPEED_SAMPLES passes (a pass
+        cut by the deadline counts with the time it had, a lower bound) times CLIP_SPEED_MARGIN; CLIP_S_PER_MB until
+        a pass over an extract of at least CLIP_SPEED_MIN_BYTES is recorded."""
+        rows = self.passes[-CLIP_SPEED_SAMPLES:]
+        return max(r["sPerMb"] for r in rows) * CLIP_SPEED_MARGIN if rows else CLIP_S_PER_MB
+
+    def record(self, fid, size, targets, seconds, ended):
+        if size < CLIP_SPEED_MIN_BYTES or seconds <= 0:
+            return
+        self.passes.append({"at": now_iso(), "extract": fid, "mb": round(size / MB, 1), "targets": targets,
+                            "s": round(seconds, 1), "sPerMb": round(seconds / (size / MB), 4), "ended": bool(ended)})
+        self.save()
+
+    def cut(self, fid):
+        e = self.cuts.get(fid) or {}
+        if time.time() - (parse_iso(e.get("at") or "") or 0) > GIVE_UP_S:
+            return 0
+        return e.get("cut", 0)
+
+    def set_cut(self, fid, n, why=None):
+        if n <= 0:
+            self.cuts.pop(fid, None)
+        else:
+            self.cuts[fid] = {"cut": n, "at": now_iso(), **({"why": why} if why else {})}
+        self.save()
+
+    def give_up(self, fid, size, run_s, reason):
+        self.cuts.pop(fid, None)
+        self.given[fid] = {"at": now_iso(), "bytes": size, "runS": run_s, "reason": reason}
+        self.save()
+        return self.given[fid]
+
+    def given_up(self, run_s=None, now=None):
+        """{extract id: entry} of the extracts given up and still left out: younger than GIVE_UP_S, and the run budget
+        (when known) not larger than when they were given up."""
+        now = time.time() if now is None else now
+        out = {}
+        for fid, e in self.given.items():
+            if now - (parse_iso(e.get("at") or "") or 0) > GIVE_UP_S:
+                continue
+            if isinstance(run_s, (int, float)) and isinstance(e.get("runS"), (int, float)) and run_s > e["runS"]:
+                continue
+            out[fid] = e
+        return out
+
+
 def clip_reserve_s(extract_bytes):
-    """Time an OSM clip of an extract of this size needs at most (with margin)."""
-    return max(CLIP_RESERVE_S, CLIP_S_PER_MB * extract_bytes / MB)
+    """Time an OSM clip of an extract of this size needs at most here (measured speed, with margin)."""
+    return max(CLIP_RESERVE_S, ClipLog().s_per_mb() * extract_bytes / MB)
+
+
+def osm_cap_for_run(max_download_bytes, run_s):
+    """The largest extract a run plans: --max-download-mb, and no larger than what a clip at the measured speed does
+    in the run budget less CLIP_OVERHEAD_S (an extract whose clip cannot fit a run would be downloaded for nothing).
+    Returns (cap bytes, seconds per MB)."""
+    s_per_mb = ClipLog().s_per_mb()
+    clip_cap = int(max(0.0, run_s - CLIP_OVERHEAD_S) / s_per_mb * MB) if run_s else int(max_download_bytes)
+    return min(int(max_download_bytes), clip_cap), s_per_mb
 
 
 def fresh_piece(path, max_age_s=14 * 86400):
@@ -1409,6 +1523,31 @@ def raw_prefix(fid):
     return safe_name(fid) + "--"
 
 
+def osm_files_on_disk():
+    """Names of the extracts in _dl: finished raw files and .part downloads."""
+    try:
+        names = os.listdir(DL_DIR)
+    except FileNotFoundError:
+        return []
+    return sorted(n for n in names if n.endswith(".osm.pbf") or n.endswith(".osm.pbf.part"))
+
+
+def transient_bytes():
+    """Bytes of the transient files now (_dl and _tiles)."""
+    total = 0
+    for d in (DL_DIR, TILE_DIR):
+        try:
+            names = os.listdir(d)
+        except FileNotFoundError:
+            continue
+        for n in names:
+            try:
+                total += os.path.getsize(os.path.join(d, n))
+            except OSError:
+                pass
+    return total
+
+
 def downloaded_bytes(fid):
     """Bytes of the extract `fid` already in _dl (a finished raw or a .part): what a plan need not download again."""
     try:
@@ -1438,6 +1577,7 @@ class Extracts:
         doc = read_json(SIZES_FILE, {})
         self.cache = doc.get("extracts", {}) if isinstance(doc, dict) and isinstance(doc.get("extracts"), dict) else {}
         self.dirty = False
+        self.given_up = ClipLog().given_up(getattr(http.limits, "run_s", None))   # left out of every plan
 
     def load(self):
         if self.feats is None:
@@ -1472,12 +1612,17 @@ class Extracts:
 
     def plan(self, clip, cap, cands=None):
         """plan_cover() for a box: the candidates (computed unless given), their sizes, an extract already (partly)
-        downloaded counted for what is left of it. Returns the plan with 'candidates' {id: bytes}."""
+        downloaded counted for what is left of it; an extract given up (ClipLog) is left out. Returns the plan with
+        'candidates' {id: bytes}."""
         pts = bbox_points(clip)
         cands = candidate_extracts(self.feats, clip, pts) if cands is None else cands
+        gone = sorted(f["id"] for f in cands if f["id"] in self.given_up)
+        cands = [f for f in cands if f["id"] not in self.given_up]
         sizes = {f["id"]: self.size(f["id"]) for f in cands}
         costs = {fid: sz - downloaded_bytes(fid) for fid, sz in sizes.items() if isinstance(sz, int)}
         plan = plan_cover(cands, pts, sizes, cap, costs)
+        if plan["ids"] is None and gone:
+            plan["reason"] += f" ({', '.join(gone)} left out: its clip did not end within a run here)"
         plan["candidates"] = sizes
         return plan
 
@@ -1535,7 +1680,8 @@ def source_complete(m, sid):
 
 
 class Job:
-    def __init__(self, cities, groups, limits, http, refresh_days, margin_km, plan_only=False, fleet=None):
+    def __init__(self, cities, groups, limits, http, refresh_days, margin_km, plan_only=False, fleet=None,
+                 osm_cap=None):
         self.cities = cities
         self.groups = groups
         self.lim = limits
@@ -1544,9 +1690,14 @@ class Job:
         self.margin_km = margin_km
         self.plan_only = plan_only
         self.fleet = fleet
+        self.osm_cap = int(osm_cap) if osm_cap else limits.cap   # the largest extract a plan may use (osm_cap_for_run)
         self.manifests = fleet.manifests if fleet is not None else \
             {c["id"]: Manifest(c, margin_km=margin_km) for c in cities}
         self.extracts = None
+        self.clips = ClipLog()
+        self.raws_before = None        # raw extracts in _dl when this run first looked (waiting from an earlier run)
+        self.time_gated = set()        # extracts whose raw had no time left for its clip in this run (counted once)
+        self.owner_sha = {}            # (path, size, mtime) -> sha256 of an owner file, hashed once per run
         self.notes = []
         self.waiting = {}
         self.plan = {}
@@ -1564,10 +1715,52 @@ class Job:
 
     def co_clip_candidates(self, sid, exclude):
         """--fleet: the admitted cities beyond this run's set that are due for `sid` (a downloaded extract or tile is
-        clipped for them too); nothing otherwise."""
+        clipped for them too); nothing otherwise. The admission is measured again first (the clips written so far in
+        this run count), so a co-clip never starts a city the kept-cap or the disk no longer admits. For every source
+        but OpenStreetMap only cities whose OpenStreetMap cover is known (clipped, or planned under the cap) qualify:
+        a city deferred later must not hold clips (an OpenStreetMap co-clip needs no plan: the extract covers the
+        box)."""
         if self.fleet is None or self.plan_only:
             return []
-        return [c for c in self.fleet.horizon if c["id"] not in exclude and self.due(c["id"], sid)]
+        self.fleet.readmit()
+        return [c for c in self.fleet.horizon if c["id"] not in exclude and self.due(c["id"], sid)
+                and (sid == "osm" or self.fleet.osm_known(c["id"]))]
+
+    def expected_bytes(self, cid):
+        """Kept bytes expected for a city's clips (--fleet: the measured density; otherwise the default)."""
+        if self.fleet is not None:
+            return self.fleet.expected(cid)
+        return int(DEFAULT_BYTES_PER_KM2 * box_area_km2(self.manifests[cid].clip))
+
+    def fit_disk(self, fid, chunk, raw_bytes):
+        """The first targets of a clip pass whose clips pass the disk gate (the guard's start threshold plus twice what
+        the pass may write: each city's expected size, at most the extract's): fewer targets on a tight disk, none
+        (Deferred, the raw stays) when even the first does not fit."""
+        while True:
+            est = sum(min(raw_bytes, self.expected_bytes(t["id"])) for t in chunk)
+            ok, why = self.lim.disk_gate(est)
+            if ok:
+                return chunk
+            if len(chunk) == 1:
+                raise Deferred(f"osm {fid}: no room for the clip: {why}")
+            chunk = chunk[:len(chunk) // 2]
+
+    def osm_retry_holds(self):
+        """Extracts whose raw stays for a city whose clip failed and that waits for its retry (the back-off of
+        needs_run): not deleted as unused before the retry. The clean-up's one-day rule still bounds it."""
+        out = set()
+        for cid, m in self.manifests.items():
+            e = m.entry("osm")
+            if e.get("status") == "error" and isinstance(e.get("extract"), str) and not self.due(cid, "osm"):
+                out.add(e["extract"])
+        return out
+
+    def owner_sha256(self, path):
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime)
+        if key not in self.owner_sha:
+            self.owner_sha[key] = file_digests(path)["sha256"]
+        return self.owner_sha[key]
 
     def wait(self, cid, sid, reason):
         self.waiting.setdefault(reason[:160], []).append(f"{cid}/{sid}")
@@ -1581,15 +1774,16 @@ class Job:
             m.save()
             self.touched.add(cid)
 
-    def fail(self, cid, sid, ex):
+    def fail(self, cid, sid, ex, **extra):
         """Recorded as an error and retried later, with a longer wait after each consecutive failure (needs_run): a
         failure that repeats (a clip out of memory, a file that cannot be read) costs a retry every 72 h, not every run.
-        A success (done) starts the count again."""
+        A success (done) starts the count again. `extra`: e.g. the extract whose clip failed (its raw is kept for the
+        retry: osm_retry_holds)."""
         m = self.manifests[cid]
         e = dict(m.entry(sid))
         n = e.get("failures")
         e.update({"status": "error", "error": f"{type(ex).__name__}: {ex}"[:400], "lastAttempt": now_iso(),
-                  "failures": (n if isinstance(n, int) and n > 0 else 0) + 1})
+                  "failures": (n if isinstance(n, int) and n > 0 else 0) + 1, **extra})
         m.set(sid, e)
         m.save()
         self.touched.add(cid)
@@ -1703,8 +1897,12 @@ class Job:
     def run_pelletier(self):
         folder = os.path.join(OWNER_DIR, "pelletier")
         files = sorted(f for f in os.listdir(folder) if f.lower().endswith(".tif")) if os.path.isdir(folder) else []
-        # --fleet: once the owner's files are there they are clipped (locally) for every admitted city
-        for c in (self.fleet.horizon if self.fleet is not None and files and not self.plan_only else self.cities):
+        # --fleet: once the owner's files are there they are clipped (locally) for the run's cities and, a bounded
+        # number per run, for the admitted cities beyond them; each owner file is hashed once per run
+        targets = list(self.cities)
+        if self.fleet is not None and files and not self.plan_only:
+            targets += self.co_clip_candidates("pelletier", {c["id"] for c in self.cities})[:PELLETIER_CO_CLIPS]
+        for c in targets:
             cid = c["id"]
             if not self.due(cid, "pelletier"):
                 continue
@@ -1721,14 +1919,20 @@ class Job:
             if self.plan_only or not raster_libs():
                 continue
             try:
+                self.lim.check_time(f"{cid}/pelletier")
+            except Deferred as ex:
+                self.notes.append(str(ex))
+                return
+            try:
                 out_files, inputs = [], []
                 for f in files:
                     src = os.path.join(folder, f)
                     out = os.path.join(m.dir, "pelletier_" + safe_name(f))
+                    os.makedirs(m.dir, exist_ok=True)
                     info = clip_raster(src, m.clip, out)
                     if info:
                         out_files.append(file_entry(out, shape=info["shape"]))
-                        inputs.append({"file": f, "sha256": file_digests(src)["sha256"], "window": info["window"]})
+                        inputs.append({"file": f, "sha256": self.owner_sha256(src), "window": info["window"]})
                 self.done(cid, "pelletier", out_files, inputs)
             except Exception as ex:  # noqa: BLE001
                 self.fail(cid, "pelletier", ex)
@@ -1861,8 +2065,10 @@ class Job:
         merged. `kept_only` (--fleet, first thing in a run): only the raw extracts already downloaded and waiting for
         their clip."""
         pending = [c for c in self.cities if self.due(c["id"], "osm")]
-        has_raw = self.fleet is not None and not self.plan_only and os.path.isdir(DL_DIR) and \
-            any(n.endswith(".osm.pbf") for n in os.listdir(DL_DIR))
+        on_disk = osm_files_on_disk()
+        if self.raws_before is None:
+            self.raws_before = {n for n in on_disk if n.endswith(".osm.pbf")}
+        has_raw = self.fleet is not None and not self.plan_only and any(n.endswith(".osm.pbf") for n in on_disk)
         if (kept_only and not has_raw) or (not pending and not has_raw):
             return
         if not self.plan_only and not osm_libs():
@@ -1888,7 +2094,7 @@ class Job:
             cands = candidate_extracts(feats, m.clip, bbox_points(m.clip))
             cand_ids[cid] = [f["id"] for f in cands]
             try:
-                plan = ex.plan(m.clip, self.lim.cap, cands)
+                plan = ex.plan(m.clip, self.osm_cap, cands)
             except Deferred as e:
                 self.wait(cid, "osm", str(e))
                 continue
@@ -1916,7 +2122,9 @@ class Job:
                 by_extract.setdefault(fid, []).append(c["id"])
         for fid in kept:
             by_extract.setdefault(fid, [])
-        order = sorted(by_extract, key=lambda f: (f not in kept, -len(by_extract[f]),
+        holds = self.osm_retry_holds() if kept else set()
+        # a raw waiting for its clip first, then a download under way (its .part), then the extracts serving most cities
+        order = sorted(by_extract, key=lambda f: (f not in kept, downloaded_bytes(f) == 0, -len(by_extract[f]),
                                                   sizes.get(f) or ex.info(f).get("bytes") or 0, f))
         if kept_only:
             order = [f for f in order if f in kept]
@@ -1924,6 +2132,7 @@ class Job:
         piece = lambda cid, fid: os.path.join(pieces_dir(cid), safe_name(fid) + ".osm.pbf")  # noqa: E731
         active = {c["id"] for c in self.cities}
         current = set()
+        clips = self.clips
         for fid in order:
             cids = [cid for cid in by_extract[fid] if not fresh_piece(piece(cid, fid))]
             extra = []
@@ -1934,7 +2143,8 @@ class Job:
                         extra.append(c["id"])
             targets = cids + extra
             if not targets:
-                if fid in kept:                          # a raw nobody needs any more
+                # a raw nobody needs any more; one whose clip failed stays for the retry of its cities (back-off)
+                if fid in kept and fid not in holds:
                     remove_quietly(kept.pop(fid))
                 continue
             if extra:
@@ -1945,7 +2155,8 @@ class Job:
             # checks (size, md5). Anything else keeps the verified file for the next run, which reuses it instead of
             # downloading it again: the deadline, SIGTERM (the guard's sentinel, a deploy restart: SystemExit, which no
             # handler here catches), a 429 on the .md5, a clip that fails (out of memory). The clean-up below bounds
-            # how long.
+            # how long; ClipLog gives the extract up when its clip never ends. The cities clipped along (`extra`) get
+            # no waiting or error entry: they wait for the next pass over the file, or for their own turn.
             try:
                 self.lim.check_time(f"osm {fid}")
                 latest = ex.resolve(fid)
@@ -1955,39 +2166,61 @@ class Job:
                 current.add(os.path.basename(raw))
                 if not os.path.exists(raw):
                     if self.fleet is not None:
-                        others = [p for f, p in kept.items() if f != fid and os.path.exists(p)]
-                        if others:
-                            raise Deferred(f"osm {fid}: {os.path.basename(others[0])} waits for its clip: no other "
-                                           "extract is downloaded meanwhile")
+                        # one extract on disk at a time (the transient ceiling of the kept-cap's disk check)
+                        other = next((n for n in osm_files_on_disk() if not n.startswith(raw_prefix(fid))), None)
+                        if other and other.endswith(".part"):
+                            raise Deferred(f"osm {fid}: {other[:-len('.part')]} is still being downloaded: one "
+                                           "extract on disk at a time")
+                        if other:
+                            raise Deferred(f"osm {fid}: {other} waits for its clip: no other extract is downloaded "
+                                           "meanwhile")
                     elif self.lim.time_left() < clip_reserve_s(info["bytes"]):
                         raise Deferred(f"osm {fid}: too little time left in this run to download and clip "
                                        f"{info['bytes'] / MB:.0f} MB (next run)")
                 md5 = parse_md5(self.http.get_small(info["url"] + ".md5", SMALL_MAX_BYTES).decode("ascii", "replace"), fname)
                 got = download(self.http, info["url"], raw, info["bytes"], md5=md5, partial_ok=self.fleet is not None)
+                try:
+                    os.utime(raw, None)                  # in use: the clean-up's age rules count from now
+                except OSError:
+                    pass
                 if self.fleet is not None:
                     kept[fid] = raw
                 print(f"  osm {fid}: {got['bytes'] / 1e6:.0f} MB downloaded ({got['downloadedNow'] / 1e6:.0f} MB now), "
                       f"md5 verified; clipping for {', '.join(targets)}", flush=True)
-                attempts_file = raw + ".clip.json"
                 while remaining:
-                    if self.lim.time_left() < clip_reserve_s(info["bytes"]):
-                        raise Deferred(f"osm {fid}: downloaded; too little time left to clip it in this run (next run)")
-                    # a pass that did not end (deadline, the guard's SIGTERM, out of memory) counts: the next pass
-                    # takes half the cities, and after CLIP_MAX_ATTEMPTS the extract is given up (back-off)
-                    cut = read_json(attempts_file, {}).get("cut", 0)
+                    # a pass that did not end (deadline, the guard's SIGTERM, out of memory) counts, and so does a run
+                    # with no time left for a raw that waited from an earlier one: the next pass takes half the
+                    # cities, and after CLIP_MAX_ATTEMPTS the extract is given up (ClipLog: no new download loop)
+                    cut = clips.cut(fid)
                     if cut >= CLIP_MAX_ATTEMPTS:
-                        remove_quietly(raw, attempts_file)
+                        remove_quietly(raw)
                         kept.pop(fid, None)
-                        raise SourceError(f"the clip of {fid} did not end {cut} times (deadline, guard stop or memory): "
-                                          "given up, the raw extract is removed")
+                        why = (f"its clip did not end {cut} times ({info['bytes'] / MB:.0f} MB at about "
+                               f"{clips.s_per_mb():.1f} s/MB: cut at the end of a run, stopped by the guard, out of "
+                               "memory, or no time left for it)")
+                        ex.given_up[fid] = clips.give_up(fid, info["bytes"], self.lim.run_s, why)
+                        raise GivenUp(f"osm {fid}: given up, {why}; the raw extract is removed and {fid} is left out of "
+                                      f"the plans for {GIVE_UP_S // 86400} days or until the run budget grows")
+                    if self.lim.time_left() < clip_reserve_s(info["bytes"]):
+                        if os.path.basename(raw) in self.raws_before and fid not in self.time_gated:
+                            self.time_gated.add(fid)
+                            clips.set_cut(fid, cut + 1, "too little time left for the clip in a run")
+                            continue
+                        raise Deferred(f"osm {fid}: downloaded; too little time left to clip it in this run (next run)")
                     chunk = []
                     for cid in remaining[:max(1, CLIP_MAX_TARGETS >> cut)]:
                         os.makedirs(pieces_dir(cid), exist_ok=True)
                         chunk.append({"id": cid, "bbox": self.manifests[cid].clip, "out": piece(cid, fid)})
-                    write_json_atomic(attempts_file, {"cut": cut + 1, "at": now_iso()})
+                    chunk = self.fit_disk(fid, chunk, info["bytes"])
+                    clips.set_cut(fid, cut + 1, "a pass did not end")
                     t0 = time.time()
-                    counts = clip_osm(raw, chunk, deadline=self.lim.deadline)
-                    write_json_atomic(attempts_file, {"cut": 0, "at": now_iso()})
+                    try:
+                        counts = clip_osm(raw, chunk, deadline=self.lim.deadline)
+                    except Deferred:
+                        clips.record(fid, info["bytes"], len(chunk), time.time() - t0, ended=False)
+                        raise
+                    clips.record(fid, info["bytes"], len(chunk), time.time() - t0, ended=True)
+                    clips.set_cut(fid, 0)
                     print(f"  osm {fid}: clipped in {time.time() - t0:.0f} s: {counts}", flush=True)
                     for t in chunk:
                         if t["id"] in counts:
@@ -2000,21 +2233,23 @@ class Job:
                     if postponed:
                         print(f"  osm {fid}: postponed to another pass (memory): {', '.join(postponed)}", flush=True)
                     remaining = [cid for cid in remaining if cid not in counts]
-                remove_quietly(raw, attempts_file)    # clipped for every target: the raw extract is not kept
+                remove_quietly(raw)                     # clipped for every target: the raw extract is not kept
                 kept.pop(fid, None)
             except Deferred as e:
                 for cid in remaining:
-                    self.wait(cid, "osm", str(e))
+                    if cid not in extra:
+                        self.wait(cid, "osm", str(e))
                 if "deadline" in str(e):
                     break
             except Exception as e:  # noqa: BLE001
                 for cid in remaining:
-                    self.fail(cid, "osm", e)
+                    if cid not in extra:
+                        self.fail(cid, "osm", e, extract=fid)
         # transient files no unfinished city needs any more: extracts of no such city, parts idle for a week, raw
-        # extracts older than a day that this run did not use. An unfinished city is a pending one (every candidate
-        # extract, even when its planning failed in this run: a 429 on a HEAD must not cost a half-downloaded
-        # extract) or one whose last attempt failed (waiting for its retry, its raw extract kept); --fleet: also a
-        # raw extract still waiting for its clip.
+        # extracts not used for a day. An unfinished city is a pending one (every candidate extract, even when its
+        # planning failed in this run: a 429 on a HEAD must not cost a half-downloaded extract) or one whose last
+        # attempt failed (waiting for its retry, its raw extract kept); --fleet: also a raw extract still waiting for
+        # its clip, or kept for the retry of a failed clip (a day at most: then it is downloaded again).
         if os.path.isdir(DL_DIR) and not kept_only:
             protect = set(by_extract) | set(kept)
             for c in self.cities:
@@ -2027,14 +2262,14 @@ class Job:
             active_prefixes = tuple(raw_prefix(f) for f in protect)
             for name in os.listdir(DL_DIR):
                 path = os.path.join(DL_DIR, name)
+                if name.endswith(".clip.json"):           # pass counts of an earlier version: ClipLog keeps them now
+                    remove_quietly(path)
+                    continue
                 age = time.time() - os.path.getmtime(path)
                 raw_done = name.endswith(".osm.pbf")
                 if not name.startswith(active_prefixes) or age > 7 * 86400 or \
                         (raw_done and age > 86400 and name not in current):
                     remove_quietly(path)
-            for name in os.listdir(DL_DIR):           # the clip attempts of a raw extract that is gone
-                if name.endswith(".clip.json") and not os.path.exists(os.path.join(DL_DIR, name[:-len(".clip.json")])):
-                    remove_quietly(os.path.join(DL_DIR, name))
         # cities whose pieces are all there: merge, record, drop the pieces
         for cid, ids in plans.items():
             pd = pieces_dir(cid)
@@ -2159,31 +2394,43 @@ def fleet_queue(pinned_path, priority_path=None, top_path=None):
 
 
 class Fleet:
-    """--fleet: the queue, how far the kept-cap admits it, the deferred cities and the coverage manifest.
+    """--fleet: the queue, how far the kept-cap and the disk admit it, the deferred cities and the coverage manifest.
 
-    Admission: the bytes kept now (every city folder) plus, for every admitted city not covered yet, what it still
-    needs to reach the average size of a covered city (DEFAULT_CITY_BYTES until MEASURED_MIN_CITIES are covered)
-    must fit the kept-cap. The queue is admitted in order up to the first city that does not fit: from there on no
-    new city is started (`cap_note` says so). The pinned cities are always admitted. A downloaded extract or tile is
-    clipped for every admitted city it serves; a run works on the pinned cities and on --max-active admitted cities
-    not covered yet (those whose OpenStreetMap is clipped first: they need only the cheap sources)."""
+    Admission: every city covered, every pinned city and every city already started (it holds clips or a manifest:
+    finishing it is cheaper than leaving its files behind) is admitted; the cities not started yet are admitted in
+    queue order while the bytes kept now plus what every admitted city not covered yet still needs fit the kept-cap,
+    and while that growth leaves the disk DISK_RESERVE_GB above the guard's start threshold with the transient files
+    at their ceiling (one extract at the cap + the GHSL tile cache). From the first city that does not fit, no new
+    city is started (`cap_note` says why). What a city needs is its clip box area times the kept bytes per km² of the
+    covered cities (DEFAULT_BYTES_PER_KM2 until MEASURED_MIN_CITIES beyond the pinned ones are covered): the queue's
+    boxes are 2-3 times the pinned ones, so a flat average of those would admit far too many. The admission is measured
+    again before every co-clip (Job.co_clip_candidates). A downloaded extract or tile is clipped for every admitted
+    city it serves; a run works on the pinned cities and on --max-active admitted cities not covered yet that have a
+    source due now: the validation cities before the others, and within a tier those whose OpenStreetMap is clipped
+    first (they need only the cheap sources)."""
 
-    def __init__(self, queue, margin_km, kept_cap, max_active, refresh_days, extract_cap):
+    def __init__(self, queue, margin_km, kept_cap, max_active, refresh_days, extract_cap, free_bytes=None, th=None):
         self.queue = queue
         self.tier = {c["id"]: c["tier"] for c in queue}
         self.manifests = {c["id"]: Manifest(c, margin_km=margin_km) for c in queue}
+        self.area = {cid: box_area_km2(m.clip) for cid, m in self.manifests.items()}
         self.kept_cap = int(kept_cap)
         self.max_active = int(max_active)
         self.refresh_days = refresh_days
         self.extract_cap = int(extract_cap)
+        self.free_bytes = free_bytes       # None: the disk is not watched (tests)
+        self.th = th
         prev = read_json(COVERAGE_FILE, {})
         rows = prev.get("cities") if isinstance(prev, dict) else None
         self.prev = rows if isinstance(rows, dict) else {}
         self.deferred = {cid: {k: e.get(k) for k in ("reason", "at", "capBytes")} for cid, e in self.prev.items()
                          if isinstance(e, dict) and e.get("status") == "deferred" and cid in self.manifests}
+        self.planned = {cid: e["osmPlanned"] for cid, e in self.prev.items()          # OpenStreetMap cover found
+                        if isinstance(e, dict) and isinstance(e.get("osmPlanned"), str) and cid in self.manifests}
         self.horizon, self.active = [], []
-        self.avg, self.measured, self.kept, self.projected = DEFAULT_CITY_BYTES, 0, 0, 0
-        self.cap_note = None
+        self.density, self.density_note, self.measured = DEFAULT_BYTES_PER_KM2, "default", 0
+        self.kept, self.projected, self.disk_room = 0, 0, None
+        self.cap_note, self.cap_by = None, None
         self.notes = []
         self.status = None
         self.out = sys.stdout              # --plan: stderr (stdout carries the plan)
@@ -2206,6 +2453,13 @@ class Fleet:
         m = self.manifests[cid]
         return all(source_complete(m, sid) for sid in COVERAGE_SOURCES)
 
+    def started(self, cid, size):
+        return size > 0 or bool(self.manifests[cid].doc["sources"])
+
+    def expected(self, cid):
+        """Kept bytes a city's clips are expected to reach: its clip box area times the density."""
+        return int(self.density * self.area.get(cid, 0.0))
+
     def is_deferred(self, cid, now=None):
         d = self.deferred.get(cid)
         if not d:
@@ -2220,44 +2474,116 @@ class Fleet:
         if cid not in self.manifests or self.tier.get(cid) == "pinned":
             return                             # a pinned city is never deferred: it waits, and says why
         self.deferred[cid] = {"reason": reason, "at": now_iso(), "capBytes": self.extract_cap}
+        self.planned.pop(cid, None)
         print(f"  {cid}: deferred ({reason})", file=self.out, flush=True)
 
+    def osm_known(self, cid):
+        """The city's OpenStreetMap cover is known: clipped, or planned under the cap (preplan), and not deferred.
+        Only such cities get clips of other sources, so a city deferred later holds none."""
+        if self.is_deferred(cid):
+            return False
+        if self.tier.get(cid) == "pinned" or cid in self.planned:
+            return True
+        return self.manifests[cid].entry("osm").get("status") in ("done", "absent")
+
+    def measure(self, sizes, done):
+        """The kept bytes per km² of clip box: measured on the covered cities beyond the pinned ones once
+        MEASURED_MIN_CITIES are; until then DEFAULT_BYTES_PER_KM2, or the pinned cities' own measure when it is
+        higher."""
+        def rate(cids):
+            area = sum(self.area[c] for c in cids)
+            return sum(sizes[c] for c in cids) / area if area > 0 else 0.0
+        measured = [c for c in done if sizes[c] > 0 and self.area.get(c, 0) > 0]
+        queue_done = [c for c in measured if self.tier.get(c) != "pinned"]
+        if len(queue_done) >= MEASURED_MIN_CITIES:
+            self.density, self.measured = rate(queue_done), len(queue_done)
+            self.density_note = f"measured on {len(queue_done)} covered cities"
+        elif len(measured) >= MEASURED_MIN_CITIES and rate(measured) > DEFAULT_BYTES_PER_KM2:
+            self.density, self.measured = rate(measured), len(measured)
+            self.density_note = f"measured on {len(measured)} covered cities, pinned included"
+        else:
+            self.density, self.measured = DEFAULT_BYTES_PER_KM2, 0
+            self.density_note = (f"default until {MEASURED_MIN_CITIES} cities beyond the pinned ones are covered "
+                                 f"({len(queue_done)} so far)")
+
+    def disk_headroom(self):
+        """(bytes the kept clips may still grow by, free bytes): the free disk, plus the transient files now (counted at
+        their ceiling instead), minus that ceiling (one extract at the cap + the GHSL tile cache: the fleet holds one
+        extract on disk at a time) and the guard's start threshold plus DISK_RESERVE_GB. (None, None) when the disk is
+        not watched; (-1, None) when it cannot be measured (fail closed: no new city)."""
+        if self.free_bytes is None or not self.th:
+            return None, None
+        try:
+            free = int(self.free_bytes())
+        except Exception:  # noqa: BLE001
+            return -1, None
+        floor = int((self.th["disk_start_gb"] + DISK_RESERVE_GB) * 1e9)
+        return free + transient_bytes() - (self.extract_cap + TILE_CACHE_MAX_BYTES) - floor, free
+
     def admit(self, sizes, done):
-        measured = [sizes[c] for c in done if sizes[c] > 0]
-        self.measured = len(measured)
-        self.avg = int(sum(measured) / len(measured)) if len(measured) >= MEASURED_MIN_CITIES else DEFAULT_CITY_BYTES
+        self.measure(sizes, done)
         self.kept = projected = sum(sizes.values())
-        self.horizon, self.cap_note = [], None
+        room, free = self.disk_headroom()
+        self.disk_room = room
+        self.horizon, self.cap_note, self.cap_by = [], None, None
         for i, c in enumerate(self.queue):
             cid = c["id"]
             if self.is_deferred(cid):
                 continue
-            if cid not in done:
-                extra = max(0, self.avg - sizes[cid])
-                if projected + extra > self.kept_cap and c["tier"] != "pinned":
+            if cid in done:
+                self.horizon.append(c)
+                continue
+            extra = max(0, self.expected(cid) - sizes[cid])
+            if c["tier"] != "pinned" and not self.started(cid, sizes[cid]):
+                if self.cap_note is not None:
+                    continue
+                where = f"no city is started from {cid} (queue position {i + 1}, about {extra / MB:.0f} MB) on"
+                if projected + extra > self.kept_cap:
                     open_ = sum(1 for x in self.horizon if x["id"] not in done)
+                    self.cap_by = "kept-cap"
                     self.cap_note = (f"kept-cap {self.kept_cap / 1e9:g} GB: {self.kept / 1e9:.2f} GB kept + "
                                      f"{(projected - self.kept) / 1e9:.2f} GB expected for the {open_} admitted cities "
-                                     f"not covered yet (about {self.avg / MB:.0f} MB each): no city is started from "
-                                     f"{cid} (queue position {i + 1}) on")
-                    break
-                projected += extra
+                                     f"not covered yet ({self.density / 1e3:.0f} kB per km² of clip box): {where}")
+                    continue
+                if room is not None and projected - self.kept + extra > room:
+                    self.cap_by = "disk"
+                    self.cap_note = ("disk: free disk not measurable: " + where if free is None else
+                                     f"disk: {free / 1e9:.1f} GB free; {(projected - self.kept + extra) / 1e9:.2f} GB "
+                                     f"more kept would leave less than the guard's start "
+                                     f"{self.th['disk_start_gb']:g} GB + {DISK_RESERVE_GB:g} GB of reserve + "
+                                     f"{(self.extract_cap + TILE_CACHE_MAX_BYTES) / 1e9:.1f} GB of transient files: "
+                                     + where)
+                    continue
+            projected += extra
             self.horizon.append(c)
         self.projected = projected
 
-    def select(self):
-        """The cities of this run: every pinned one (refresh), then --max-active admitted cities not covered yet."""
+    def readmit(self):
+        """The admission measured again (sizes on disk, covered cities); returns the covered cities."""
         sizes = {cid: self.city_bytes(cid) for cid in self.manifests}
         done = {cid for cid in self.manifests if self.complete(cid)}
         self.admit(sizes, done)
-        todo = [c for c in self.horizon if c["tier"] != "pinned" and c["id"] not in done]
-        todo.sort(key=lambda c: 0 if source_complete(self.manifests[c["id"]], "osm") else 1)   # stable: queue order
+        return done
+
+    def anything_due(self, cid):
+        """A source the city still lacks may be fetched now (not every one waits for an error back-off)."""
+        m = self.manifests[cid]
+        return any(source_due(m, sid, 0) for sid in COVERAGE_SOURCES)
+
+    def select(self):
+        """The cities of this run: every pinned one (refresh), then --max-active admitted cities not covered yet with a
+        source due now: by tier (validation cities first), then those whose OpenStreetMap is clipped, then queue order."""
+        done = self.readmit()
+        todo = [c for c in self.horizon if c["tier"] != "pinned" and c["id"] not in done and self.anything_due(c["id"])]
+        todo.sort(key=lambda c: (TIER_ORDER.get(c["tier"], len(TIER_ORDER)),
+                                 0 if source_complete(self.manifests[c["id"]], "osm") else 1))   # stable: queue order
         self.active = [c for c in self.horizon if c["tier"] == "pinned"] + todo[:max(0, self.max_active)]
         return self.active
 
     def preplan(self, extracts):
         """The OpenStreetMap cover of every active city that still needs one, before anything is fetched for it: a
-        city no extract under the cap can cover is deferred now. Returns the cities deferred."""
+        city no extract under the cap can cover is deferred now; one that has a cover is recorded as planned. Returns
+        the cities deferred."""
         newly = []
         for c in self.active:
             cid = c["id"]
@@ -2267,6 +2593,7 @@ class Fleet:
             plan = extracts.plan(m.clip, self.extract_cap)
             if plan["ids"] is not None:
                 self.deferred.pop(cid, None)
+                self.planned[cid] = now_iso()
             elif not any(v is None for v in plan["candidates"].values()):    # sizes known: a real answer
                 self.defer(cid, "OpenStreetMap: " + plan["reason"])
                 newly.append(cid)
@@ -2334,20 +2661,26 @@ class Fleet:
                     row["bytes"] = sizes[cid]
             else:
                 row["status"] = "pending"
-                if sizes[cid] or m.doc["sources"]:
+                if self.started(cid, sizes[cid]):
                     row.update({"reason": "in progress", "bytes": sizes[cid]})
                 else:
-                    row["reason"] = "queued" if cid in admitted else "beyond the kept-cap"
+                    row["reason"] = "queued" if cid in admitted else \
+                        ("beyond the disk room" if self.cap_by == "disk" else "beyond the kept-cap")
+                if cid in self.planned:
+                    row["osmPlanned"] = self.planned[cid]
             counts[row["status"]] += 1
             cities[cid] = row
         doc = {"schema": SCHEMA, "updated": now,
                "doc": "Coverage of the layer sources fleet (fleet/layer_sources.py --fleet, metroline-ops): per city "
-                      "covered (every source but Pelletier clipped and verified) / pending / deferred (no OpenStreetMap "
-                      "extract under the cap covers it), bytes kept, dates, extracts used. Private: never served.",
+                      "covered (every source but Pelletier clipped and verified) / pending (in progress, queued, beyond "
+                      "the kept-cap or the disk room) / deferred (no OpenStreetMap extract under the cap covers it), "
+                      "bytes kept, dates, extracts used. Private: never served.",
                "queue": {t: sum(1 for c in self.queue if c["tier"] == t) for t in ("pinned", "priority", "rank")},
                "counts": counts, "total": len(self.queue), "keptBytes": sum(sizes.values()),
-               "keptCapBytes": self.kept_cap, "averageCityBytes": self.avg, "measuredCities": self.measured,
-               "admitted": len(self.horizon), "capReached": self.cap_note is not None, "capNote": self.cap_note,
+               "keptCapBytes": self.kept_cap, "projectedBytes": self.projected, "bytesPerKm2": round(self.density),
+               "density": self.density_note, "measuredCities": self.measured, "diskRoomBytes": self.disk_room,
+               "admitted": len(self.horizon), "capReached": self.cap_note is not None, "capBy": self.cap_by,
+               "capNote": self.cap_note,
                "extractCapBytes": self.extract_cap, "active": [c["id"] for c in self.active], "notes": self.notes,
                "cities": cities}
         if write:
@@ -2407,13 +2740,13 @@ def summarise(job, started, note):
             kept += sum(f.get("bytes", 0) for f in e.get("files", []))
         if job.fleet is None or row:
             cities[cid] = row
-    transient = 0
-    for d in (DL_DIR, TILE_DIR):
-        if os.path.isdir(d):
-            transient += sum(os.path.getsize(os.path.join(d, n)) for n in os.listdir(d))
+    transient = transient_bytes()
+    clips = ClipLog()
     s = {"updated": now_iso(), "started": started, "note": note, "cities": cities, "keptBytes": kept,
          "transientBytesNow": transient, "networkBytesThisRun": job.lim.used, "budgetBytes": job.lim.budget,
-         "requestsThisRun": job.http.requests, "waiting": job.waiting, "notes": job.notes}
+         "requestsThisRun": job.http.requests, "waiting": job.waiting, "notes": job.notes,
+         "osmExtractCapBytes": job.osm_cap, "clipSecondsPerMb": round(clips.s_per_mb(), 3),
+         "extractsGivenUp": {fid: e.get("reason") for fid, e in clips.given_up(job.lim.run_s).items()}}
     if job.lim.ledger is not None:
         s["network24hBytes"] = job.lim.ledger.before + job.lim.used
         s["network24hCapBytes"] = job.lim.ledger.cap
@@ -2483,7 +2816,9 @@ def _on_term(signum, frame):
 
 
 def start_fleet(fleet, groups, http):
-    """--fleet: the cities of this run, after deferring the active cities no extract under the cap can cover."""
+    """--fleet: the cities of this run, after deferring the active cities no extract under the cap can cover. Nothing
+    is fetched for a city before its OpenStreetMap cover is known: an active city that could not be planned (Geofabrik
+    busy) sits this run out."""
     fleet.select()
     extracts = None
     if "osm" in groups:
@@ -2497,8 +2832,14 @@ def start_fleet(fleet, groups, http):
         except Exception as ex:  # noqa: BLE001 — Geofabrik busy, budget: the run plans OpenStreetMap later
             fleet.notes.append(f"OpenStreetMap not planned before the run: {ex}"[:300])
         extracts.save()
-    print(f"fleet: {len(fleet.horizon)} of {len(fleet.queue)} cities admitted (kept {fleet.kept / 1e9:.2f} GB, cap "
-          f"{fleet.kept_cap / 1e9:g} GB, about {fleet.avg / MB:.0f} MB per city); this run: "
+        unknown = [c["id"] for c in fleet.active if not fleet.osm_known(c["id"])]
+        if unknown:
+            fleet.active = [c for c in fleet.active if c["id"] not in unknown]
+            fleet.notes.append(f"not worked on in this run, their OpenStreetMap cover is not planned yet: "
+                               f"{', '.join(unknown)}"[:300])
+    print(f"fleet: {len(fleet.horizon)} of {len(fleet.queue)} cities admitted (kept {fleet.kept / 1e9:.2f} GB, "
+          f"{fleet.projected / 1e9:.2f} GB once the admitted ones are covered, cap {fleet.kept_cap / 1e9:g} GB, "
+          f"{fleet.density / 1e3:.0f} kB per km² of clip box: {fleet.density_note}); this run: "
           f"{', '.join(c['id'] for c in fleet.active)}" + (f"; {fleet.cap_note}" if fleet.cap_note else ""),
           file=fleet.out, flush=True)
     return extracts
@@ -2540,18 +2881,28 @@ def main(argv=None):
         print("another layer_sources run holds the lock: nothing to do", flush=True)
         return 0
     started = now_iso()
-    deadline = time.time() + a.budget_minutes * 60
+    run_s = a.budget_minutes * 60
+    deadline = time.time() + run_s
     ledger = NetLedger(NET_LEDGER, a.net_cap_24h_mb * MB)
-    lim = Limits(a.budget_mb * MB, deadline, a.max_download_mb * MB, guard_thresholds(), ledger=ledger)
+    lim = Limits(a.budget_mb * MB, deadline, a.max_download_mb * MB, guard_thresholds(), ledger=ledger, run_s=run_s)
     http = Http(lim)
+    # an extract whose clip at the measured speed cannot fit a run is not planned (it would be downloaded for nothing)
+    osm_cap, s_per_mb = osm_cap_for_run(a.max_download_mb * MB, run_s)
+    cap_note = None
+    if osm_cap < int(a.max_download_mb * MB):
+        cap_note = (f"OpenStreetMap extracts up to {osm_cap / MB:.0f} MB, not {a.max_download_mb:g}: a clip at "
+                    f"{s_per_mb:.2f} s/MB must fit the {a.budget_minutes:g}-minute run less {CLIP_OVERHEAD_S // 60} min")
     fleet = None
     if a.fleet:
         queue, problems = fleet_queue(a.cities, a.priority, a.top)
-        fleet = Fleet(queue, a.margin_km, a.kept_cap_mb * MB, a.max_active, a.refresh_days, a.max_download_mb * MB)
-        fleet.notes.extend(problems)
+        fleet = Fleet(queue, a.margin_km, a.kept_cap_mb * MB, a.max_active, a.refresh_days, osm_cap,
+                      free_bytes=lim.free_bytes, th=lim.th)
+        fleet.notes.extend(problems + ([cap_note] if cap_note else []))
         fleet.out = sys.stderr if a.plan else sys.stdout
         cities = []                    # chosen by start_fleet() once the run may start
-    job = Job(cities, groups, lim, http, a.refresh_days, a.margin_km, plan_only=a.plan, fleet=fleet)
+    job = Job(cities, groups, lim, http, a.refresh_days, a.margin_km, plan_only=a.plan, fleet=fleet, osm_cap=osm_cap)
+    if cap_note:
+        job.notes.append(cap_note)
     note = "interrupted"
     try:
         if not a.plan:

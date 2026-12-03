@@ -46,10 +46,10 @@ def ls(tmp_path, monkeypatch):
     yield mod
 
 
-def limits(ls, budget=100 * 10**6, cap=50 * 10**6, free=500 * GB, clock=None, deadline=1e12, sleeps=None):
+def limits(ls, budget=100 * 10**6, cap=50 * 10**6, free=500 * GB, clock=None, deadline=1e12, sleeps=None, run_s=None):
     th, _ = ls.guard.thresholds()
     return ls.Limits(budget, deadline, cap, th, free_bytes=lambda: free, clock=clock or (lambda: 0.0),
-                     sleep=(sleeps.append if sleeps is not None else (lambda s: None)))
+                     sleep=(sleeps.append if sleeps is not None else (lambda s: None)), run_s=run_s)
 
 
 # ---------------------------------------------------------------------------------------------- a local server
@@ -783,15 +783,16 @@ def test_osm_failed_clip_keeps_the_raw_and_backs_off(ls, server, monkeypatch):
     # another city's run, while this one waits for its retry: its raw is not cleaned up as an orphan
     run_osm_job(ls, [CITY, far_city])
     assert osm_entry(ls, "farcity")["status"] == "done" and osm_entry(ls)["status"] == "error"
-    assert sorted(os.listdir(ls.DL_DIR)) == [os.path.basename(raw), os.path.basename(raw) + ".clip.json"]
-    assert gets(server, dated) == 1                 # the failed pass is counted next to the kept raw
+    assert os.listdir(ls.DL_DIR) == [os.path.basename(raw)]
+    assert json.load(open(ls.CLIP_FILE))["cuts"]["solo"]["cut"] == 1      # the failed pass is counted (by extract)
+    assert gets(server, dated) == 1
     # the retry clips the kept raw: no second download
     monkeypatch.setattr(ls, "ERROR_RETRY_S", 0)
     monkeypatch.setattr(ls, "clip_osm", fake_clip)
     run_osm_job(ls, [CITY, far_city])
     e = osm_entry(ls)
     assert e["status"] == "done" and "failures" not in e and gets(server, dated) == 1
-    assert os.listdir(ls.DL_DIR) == []
+    assert os.listdir(ls.DL_DIR) == [] and "solo" not in json.load(open(ls.CLIP_FILE))["cuts"]
 
 
 def test_osm_planning_failure_keeps_the_partial_download(ls, server, monkeypatch):
@@ -970,37 +971,96 @@ def test_covered_needs_every_source_and_a_sha256_check(ls, tmp_path):
     assert json.load(open(ls.COVERAGE_FILE))["cities"]["one"]["status"] == "pending"
 
 
+def per_city(ls, monkeypatch, nbytes):
+    """The default density set so that every test box (0.05° x 0.05°, ≈ 22 km²) is expected to hold `nbytes`."""
+    area = ls.box_area_km2(city("x", 0)["bbox"])
+    monkeypatch.setattr(ls, "DEFAULT_BYTES_PER_KM2", nbytes / area)
+    return area
+
+
 def test_kept_cap_admits_the_queue_only_as_far_as_it_fits(ls, tmp_path, monkeypatch):
-    monkeypatch.setattr(ls, "DEFAULT_CITY_BYTES", 30_000)
+    per_city(ls, monkeypatch, 30_000)
     top = [city(c, i, rank=i + 1) for i, c in enumerate(("aa", "bb", "cc", "dd", "ee"))]
     fleet = make_fleet(ls, tmp_path, pinned=[city("pin", 7)], top=top + [city("pin", 7, rank=9)])
     complete_city(ls, fleet, "pin", size=3_000)
     pin = fleet.city_bytes("pin")                               # 27 kB of clips + its sources.json
     fleet.kept_cap = pin + 70_000
     fleet.select()
+    e = fleet.expected("aa")                                    # ≈ 30 kB: the box area times the default density
+    assert 29_990 <= e <= 30_000 and fleet.density_note.startswith("default")
     # kept + 30 kB expected for aa and bb = pin + 60 kB; cc would make it pin + 90 kB > the cap
     assert ids_of(fleet.horizon) == ["pin", "aa", "bb"] and ids_of(fleet.active) == ["pin", "aa", "bb"]
     assert fleet.cap_note.startswith("kept-cap ") and "for the 2 admitted cities not covered yet" in fleet.cap_note
-    assert "no city is started from cc (queue position 4) on" in fleet.cap_note
+    assert "no city is started from cc (queue position 4, about 0 MB) on" in fleet.cap_note and fleet.cap_by == "kept-cap"
     st = fleet.report()
     rows = json.load(open(ls.COVERAGE_FILE))["cities"]
-    assert st["capReached"] and st["keptCapBytes"] == pin + 70_000 and st["admitted"] == 3
+    assert st["capReached"] and st["keptCapBytes"] == pin + 70_000 and st["admitted"] == 3 and st["capBy"] == "kept-cap"
     assert [rows[c]["reason"] for c in ("aa", "cc", "ee")] == ["queued", "beyond the kept-cap", "beyond the kept-cap"]
-    # a city in progress counts with what it still needs; the measured average replaces the default
+    # a city in progress counts with what it still needs
     os.makedirs(fleet.manifests["aa"].dir)
     with open(os.path.join(fleet.manifests["aa"].dir, "part.bin"), "wb") as f:
         f.write(b"x" * 20_000)
     fleet.select()
-    assert ids_of(fleet.horizon) == ["pin", "aa", "bb"] and fleet.projected == pin + 20_000 + 10_000 + 30_000
-    monkeypatch.setattr(ls, "MEASURED_MIN_CITIES", 1)
-    fleet.kept_cap = 4 * pin + 20_000
-    fleet.select()                                              # one covered city: its size is the average
-    # pin + 20 kB kept, aa needs pin - 20 kB more, bb and cc pin each: 4 pin; dd would pass the cap
-    assert fleet.avg == pin and ids_of(fleet.horizon) == ["pin", "aa", "bb", "cc"]
+    assert ids_of(fleet.horizon) == ["pin", "aa", "bb"] and fleet.projected == pin + 2 * e
+    # a city started beyond the cap line (a co-clip, a file the rotation removed) stays admitted: it is finished
+    os.makedirs(fleet.manifests["ee"].dir)
+    with open(os.path.join(fleet.manifests["ee"].dir, "part.bin"), "wb") as f:
+        f.write(b"x" * 5_000)
+    fleet.select()
+    assert ids_of(fleet.horizon) == ["pin", "aa", "bb", "ee"] and "from cc (queue position 4" in fleet.cap_note
+    assert ids_of(fleet.active) == ["pin", "aa", "bb", "ee"]
     # the pinned cities are admitted even beyond the cap
     tiny = make_fleet(ls, tmp_path, pinned=[city("pin", 7)], top=top, cap=1)
     tiny.select()
-    assert ids_of(tiny.horizon) == ["pin"] and ids_of(tiny.active) == ["pin"]
+    assert ids_of(tiny.horizon) == ["pin", "aa", "ee"] and ids_of(tiny.active) == ["pin", "aa", "ee"]
+
+
+def test_the_density_is_measured_beyond_the_pinned_cities(ls, tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "MEASURED_MIN_CITIES", 2)
+    area = per_city(ls, monkeypatch, 30_000)
+    top = [city(c, i, rank=i + 1) for i, c in enumerate(("aa", "bb", "cc", "dd"))]
+    fleet = make_fleet(ls, tmp_path, pinned=[city("p1", 7), city("p2", 8)], top=top)
+    sizes = {cid: 0 for cid in fleet.manifests}
+    # two pinned cities measured below the default: the default stays (the queue's boxes are not the pinned ones)
+    sizes.update(p1=10_000, p2=10_000)
+    fleet.measure(sizes, {"p1", "p2"})
+    assert fleet.density == ls.DEFAULT_BYTES_PER_KM2 and fleet.measured == 0
+    # ... above it: theirs is used until enough queue cities are covered
+    sizes.update(p1=90_000, p2=90_000)
+    fleet.measure(sizes, {"p1", "p2"})
+    assert fleet.density == pytest.approx(90_000 / area) and "pinned included" in fleet.density_note
+    # two queue cities covered: their own measure, the pinned ones left out
+    sizes.update(aa=10_000, bb=20_000)
+    fleet.measure(sizes, {"p1", "p2", "aa", "bb"})
+    assert fleet.density == pytest.approx(15_000 / area) and fleet.measured == 2
+    assert fleet.expected("cc") == pytest.approx(15_000, abs=2)
+
+
+def test_the_disk_room_stops_new_cities_before_the_kept_cap(ls, tmp_path, monkeypatch):
+    per_city(ls, monkeypatch, 30_000)
+    top = [city(c, i, rank=i + 1) for i, c in enumerate(("aa", "bb", "cc"))]
+    queue, _ = ls.fleet_queue(*fleet_files(tmp_path, [], [], top))
+    th, _ = ls.guard.thresholds()
+    ceiling = 10 ** 8 + ls.TILE_CACHE_MAX_BYTES                    # one extract at the cap + the GHSL tile cache
+    floor = int((th["disk_start_gb"] + ls.DISK_RESERVE_GB) * 1e9)
+    free = [floor + ceiling + 65_000]                              # room for two cities of 30 kB, not three
+    fleet = ls.Fleet(queue, 0, 10 ** 9, 12, 90, 10 ** 8, free_bytes=lambda: free[0], th=th)
+    fleet.select()
+    assert ids_of(fleet.horizon) == ["aa", "bb"] and fleet.cap_by == "disk"
+    assert fleet.cap_note.startswith("disk: ") and "no city is started from cc (queue position 3" in fleet.cap_note
+    fleet.report()
+    assert json.load(open(ls.COVERAGE_FILE))["cities"]["cc"]["reason"] == "beyond the disk room"
+    # a transient file on disk is counted at the ceiling, not twice
+    os.makedirs(ls.DL_DIR)
+    with open(os.path.join(ls.DL_DIR, "region--region-261201.osm.pbf.part"), "wb") as f:
+        f.write(b"x" * 40_000)
+    free[0] -= 40_000
+    fleet.select()
+    assert ids_of(fleet.horizon) == ["aa", "bb"]
+    # free disk that cannot be measured starts no new city
+    fleet.free_bytes = lambda: 1 / 0
+    fleet.select()
+    assert ids_of(fleet.horizon) == [] and fleet.cap_note.startswith("disk: free disk not measurable")
 
 
 def test_a_run_works_on_max_active_cities_osm_clipped_first(ls, tmp_path):
@@ -1195,18 +1255,217 @@ def test_ghsl_tile_is_clipped_for_every_admitted_city_it_touches(ls, server, tmp
             f.write(b"clip")
         return {"window": [0, 0, 1, 1], "shape": [1, 1], "netBytesMax": 4}
     monkeypatch.setattr(ls, "clip_raster", clip)
-    monkeypatch.setattr(ls, "DEFAULT_CITY_BYTES", 10_000)
-    top = [city("aa", 0, rank=1), city("bb", 1, rank=2), city("cc", 2, rank=3)]
-    fleet = make_fleet(ls, tmp_path, top=top, max_active=1, cap=25_000)     # aa and bb admitted, cc beyond the cap
+    per_city(ls, monkeypatch, 10_000)
+    top = [city("aa", 0, rank=1), city("bb", 1, rank=2), city("cc", 2, rank=3), city("dd", 3, rank=4)]
+    fleet = make_fleet(ls, tmp_path, top=top, max_active=1, cap=35_000)     # aa, bb, cc admitted, dd beyond the cap
+    fleet.planned["bb"] = ls.now_iso()            # bb's OpenStreetMap cover is planned; cc's is not known yet
     fleet.select()
-    assert ids_of(fleet.active) == ["aa"] and ids_of(fleet.horizon) == ["aa", "bb"]
+    assert ids_of(fleet.active) == ["aa"] and ids_of(fleet.horizon) == ["aa", "bb", "cc"]
     fleet_job(ls, fleet, groups=("ghsl",)).run()
     assert gets(server, "/tile_T1.zip") == 3                                      # once per product
     for cid in ("aa", "bb"):
         doc = json.load(open(os.path.join(ls.ROOT, cid, "sources.json")))
         assert all(doc["sources"][s]["status"] == "done"
                    for s in ("ghsl_built_s_2020", "ghsl_built_s_1975", "ghsl_built_h"))
-    assert not os.path.exists(os.path.join(ls.ROOT, "cc")) and os.listdir(ls.TILE_DIR) == []
+    # cc might be deferred once planned (an extract above the cap): it gets no clip before; dd is beyond the cap
+    assert not os.path.exists(os.path.join(ls.ROOT, "cc")) and not os.path.exists(os.path.join(ls.ROOT, "dd"))
+    assert os.listdir(ls.TILE_DIR) == []
+
+
+def run_fleet(ls, tmp_path, top, max_active=12, cap=10 ** 9, pinned=(), priority=(), groups=("osm",), **kw):
+    """One --fleet run as main() does it (without the guard): select, the jobs, the reports."""
+    fleet = make_fleet(ls, tmp_path, pinned=pinned, priority=priority, top=top, cap=cap, max_active=max_active)
+    fleet.select()
+    for c in fleet.active:                         # what start_fleet's preplan records
+        fleet.planned.setdefault(c["id"], ls.now_iso())
+    job = fleet_job(ls, fleet, groups=groups, run_s=45 * 60, **kw)
+    job.run()
+    fleet.report()
+    return fleet, job
+
+
+def test_fleet_failed_clip_keeps_the_raw_through_the_back_off(ls, server, tmp_path, monkeypatch):
+    (dated, raw), = osm_server(ls, server, monkeypatch, {"region": (payload(300_000), square(8.5, 44.5, 9.7, 45.5))}).values()
+    top = [city("aa", 0, rank=1)]
+
+    def oom(raw_path, targets, deadline=None):     # e.g. the clip runs out of memory on the shared host
+        raise MemoryError()
+    monkeypatch.setattr(ls, "clip_osm", oom)
+    run_fleet(ls, tmp_path, top)
+    e = osm_entry(ls, "aa")
+    assert e["status"] == "error" and e["extract"] == "region" and os.path.exists(raw)
+    # the next run, inside the 6 h back-off: aa is not due, and its raw is not deleted as an unused one
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    run_fleet(ls, tmp_path, top)
+    assert os.path.exists(raw) and osm_entry(ls, "aa")["status"] == "error"
+    # the retry clips the kept raw: no second download
+    monkeypatch.setattr(ls, "ERROR_RETRY_S", 0)
+    run_fleet(ls, tmp_path, top)
+    assert osm_entry(ls, "aa")["status"] == "done" and gets(server, dated) == 1 and os.listdir(ls.DL_DIR) == []
+
+
+def test_a_clip_that_never_ends_is_given_up_not_downloaded_again(ls, server, tmp_path, monkeypatch):
+    (dated, raw), = osm_server(ls, server, monkeypatch, {"region": (payload(300_000), square(8.5, 44.5, 11.5, 45.5))}).values()
+    top = [city(c, i, rank=i + 1) for i, c in enumerate(("aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii", "jj"))]
+    passes = []
+
+    def slow(raw_path, targets, deadline=None):    # slower than the clip reserve: always cut at the deadline
+        passes.append(len(targets))
+        raise ls.Deferred("deadline during the OSM clip (the raw extract stays for the next run)")
+    monkeypatch.setattr(ls, "clip_osm", slow)
+    monkeypatch.setattr(ls, "ERROR_RETRY_S", 0)
+    for _ in range(14):
+        run_fleet(ls, tmp_path, top, max_active=1)
+    # five passes, each half the last (the cities clipped along included), then the extract is given up: one download
+    assert passes == [8, 4, 2, 1, 1] and gets(server, dated) == 1 and not os.path.exists(raw)
+    given = json.load(open(ls.CLIP_FILE))["givenUp"]["region"]
+    assert "did not end 5 times" in given["reason"] and given["runS"] == 45 * 60
+    cov = json.load(open(ls.COVERAGE_FILE))["cities"]
+    assert all(cov[c]["status"] == "deferred" and "region left out" in cov[c]["reason"] for c in ids_of(top))
+    # 30 days on, or a larger run budget, plans the extract again
+    log = ls.ClipLog()
+    assert set(log.given_up(45 * 60)) == {"region"} and log.given_up(60 * 60) == {}
+    assert log.given_up(45 * 60, now=ls.time.time() + ls.GIVE_UP_S + 60) == {}
+
+
+def test_a_raw_that_never_gets_time_for_its_clip_is_given_up_and_frees_the_queue(ls, server, tmp_path, monkeypatch):
+    paths = osm_server(ls, server, monkeypatch, {"west": (payload(300_000), square(8.5, 44.5, 9.1, 45.5)),
+                                                 "east": (payload(400_000), square(9.1, 44.5, 9.7, 45.5))})
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    monkeypatch.setattr(ls, "clip_reserve_s", lambda b: 1e13 if b == 300_000 else 0)   # west never fits a run
+    top = [city("aa", 0, rank=1), city("bb", 2, rank=2)]          # aa only in west, bb only in east
+    w_dated, w_raw = paths["west"]
+    e_dated, _ = paths["east"]
+    for i in range(8):
+        run_fleet(ls, tmp_path, top)
+        if i == 0:
+            assert gets(server, e_dated) == 0 and "waits for its clip" in osm_entry(ls, "bb")["reason"]
+        if os.path.exists(w_raw):                  # two days between runs: a raw in use is not aged out
+            os.utime(w_raw, (os.path.getmtime(w_raw) - 2 * 86400,) * 2)
+    # every run with no time for the waiting raw counted; the fifth gave it up: never downloaded again, east was
+    assert gets(server, w_dated) == 1 and gets(server, e_dated) == 1 and osm_entry(ls, "bb")["status"] == "done"
+    cov = json.load(open(ls.COVERAGE_FILE))["cities"]
+    assert cov["aa"]["status"] == "deferred" and "west left out" in cov["aa"]["reason"]
+
+
+def test_a_city_started_beyond_the_kept_cap_is_finished_and_co_clips_stop_at_the_cap(ls, server, tmp_path, monkeypatch):
+    (dated, raw), = osm_server(ls, server, monkeypatch, {"region": (payload(300_000), square(8.5, 44.5, 10.5, 45.5))}).values()
+    calls = []
+
+    def clip(raw_path, targets, deadline=None):
+        calls.append([t["id"] for t in targets])
+        return fake_clip(raw_path, targets)
+    monkeypatch.setattr(ls, "clip_osm", clip)
+    per_city(ls, monkeypatch, 20_000)
+    top = [city(f"c{i}", i, rank=i + 1) for i in range(6)]               # all inside "region"
+    fleet = make_fleet(ls, tmp_path, top=top, cap=50_000, max_active=2)
+    complete_city(ls, fleet, "c3", size=7_000)     # c3 was started (a co-clip of an earlier run): its rasters alone
+    m = fleet.manifests["c3"]                      # are past what the cap admits
+    m.doc["sources"].pop("osm")
+    os.remove(os.path.join(m.dir, "osm.osm.pbf"))
+    m.save()
+    fleet.select()
+    assert fleet.kept > fleet.kept_cap and ids_of(fleet.horizon) == ["c3"] and ids_of(fleet.active) == ["c3"]
+    assert "no city is started from c0 (queue position 1" in fleet.cap_note
+    fleet_job(ls, fleet).run()
+    # c3 is finished; the extract that covers every city is clipped for none of the cities the cap does not admit
+    assert calls == [["c3"]] and osm_entry(ls, "c3")["status"] == "done"
+    assert not any(os.path.exists(fleet.manifests[c].dir) for c in ("c0", "c1", "c2", "c4", "c5"))
+    st = fleet.report()
+    assert st["counts"]["covered"] == 1 and json.load(open(ls.COVERAGE_FILE))["cities"]["c3"]["status"] == "covered"
+
+
+def test_validation_cities_come_before_co_clipped_rank_cities(ls, tmp_path):
+    top = [city(f"r{i:02d}", i, rank=i + 1) for i in range(20)] + [city("p1", 30, rank=500), city("p2", 31, rank=501)]
+    fleet = make_fleet(ls, tmp_path, priority=["p1", "p2"], top=top, max_active=4)
+    for cid in ["p1"] + [f"r{i:02d}" for i in range(12)]:         # p1's extract also covered r00..r11 (co-clips)
+        complete_city(ls, fleet, cid)
+        m = fleet.manifests[cid]
+        for sid in ("glo30_dem", "worldcover"):
+            m.doc["sources"].pop(sid)
+        m.save()
+    assert ids_of(fleet.select()) == ["p1", "p2", "r00", "r01"]
+
+
+def test_a_run_skips_cities_whose_missing_sources_all_wait_for_a_retry(ls, tmp_path):
+    top = [city(c, i, rank=i + 1) for i, c in enumerate(("aa", "bb", "cc"))]
+    fleet = make_fleet(ls, tmp_path, top=top, max_active=1)
+    complete_city(ls, fleet, "aa")
+    m = fleet.manifests["aa"]
+    m.set("worldcover", {"status": "error", "error": "outage", "lastAttempt": ls.now_iso(), "failures": 1})
+    m.save()
+    assert ids_of(fleet.select()) == ["bb"] and "aa" in ids_of(fleet.horizon)    # its slot goes to the next city
+    old = ls.datetime.fromtimestamp(ls.time.time() - 7 * 3600, ls.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    m.set("worldcover", dict(m.entry("worldcover"), lastAttempt=old))
+    m.save()
+    assert ids_of(fleet.select()) == ["aa"]                     # the retry is due: back, OpenStreetMap-clipped first
+
+
+def test_pelletier_clips_a_bounded_number_of_cities_and_hashes_each_owner_file_once(ls, tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "raster_libs", lambda: True)
+    monkeypatch.setattr(ls, "PELLETIER_CO_CLIPS", 3)
+    owner = os.path.join(ls.OWNER_DIR, "pelletier")
+    os.makedirs(owner)
+    for n in ("a.tif", "b.tif"):
+        with open(os.path.join(owner, n), "wb") as f:
+            f.write(n.encode() * 1000)
+
+    def clip(src, box, out, charge=None, tags=None):
+        with open(out, "wb") as f:
+            f.write(b"clip")
+        return {"window": [0, 0, 1, 1], "shape": [1, 1], "netBytesMax": 0}
+    monkeypatch.setattr(ls, "clip_raster", clip)
+    hashed, real = [], ls.file_digests
+
+    def digests(path, algos=("sha256",)):
+        if path.startswith(owner):
+            hashed.append(os.path.basename(path))
+        return real(path, algos)
+    monkeypatch.setattr(ls, "file_digests", digests)
+    top = [city(f"c{i}", i, rank=i + 1) for i in range(8)]
+    fleet = make_fleet(ls, tmp_path, top=top, max_active=2)
+    fleet.planned.update({c["id"]: ls.now_iso() for c in top[:6]})     # c6, c7: OpenStreetMap cover not known yet
+
+    def with_pelletier():
+        return [c for c in ids_of(top) if os.path.exists(fleet.manifests[c].path) and
+                json.load(open(fleet.manifests[c].path))["sources"].get("pelletier", {}).get("status") == "done"]
+    fleet.select()
+    fleet_job(ls, fleet, groups=("pelletier",)).run()
+    assert with_pelletier() == ["c0", "c1", "c2", "c3", "c4"]           # the run's two, then three co-clips
+    assert sorted(hashed) == ["a.tif", "b.tif"]                        # each owner file hashed once in the run
+    # past the deadline the step stops between cities
+    fleet.select()
+    job = fleet_job(ls, fleet, groups=("pelletier",), deadline=-1)
+    job.run()
+    assert with_pelletier() == ["c0", "c1", "c2", "c3", "c4"] and any("deadline" in n for n in job.notes)
+
+
+def test_one_extract_on_disk_at_a_time(ls, server, tmp_path, monkeypatch):
+    paths = osm_server(ls, server, monkeypatch, {"west": (payload(3 * (1 << 20) + 12345), square(8.5, 44.5, 9.1, 45.5)),
+                                                 "east": (payload(4 * (1 << 20)), square(9.1, 44.5, 9.7, 45.5))})
+    monkeypatch.setattr(ls, "clip_osm", fake_clip)
+    monkeypatch.setattr(ls, "PARTIAL_MIN_BYTES", 1 << 20)
+    top = [city("aa", 0, rank=1), city("bb", 2, rank=2)]
+    run_fleet(ls, tmp_path, top, budget=int(2.5 * (1 << 20)))  # west (the smaller) starts, cut by the network budget
+    w_dated, w_raw = paths["west"]
+    e_dated, _ = paths["east"]
+    assert os.path.exists(w_raw + ".part") and gets(server, e_dated) == 0
+    assert "still being downloaded" in osm_entry(ls, "bb")["reason"]
+    run_fleet(ls, tmp_path, top)                               # west resumes first, then east
+    assert osm_entry(ls, "aa")["status"] == osm_entry(ls, "bb")["status"] == "done"
+    assert gets(server, w_dated) == 2 and gets(server, e_dated) == 1 and os.listdir(ls.DL_DIR) == []
+
+
+def test_the_measured_clip_speed_sets_the_largest_extract_planned(ls):
+    assert ls.osm_cap_for_run(1200 * ls.MB, 45 * 60) == (1200 * ls.MB, ls.CLIP_S_PER_MB)   # 2 s/MB: 2400 s fit
+    log = ls.ClipLog()
+    log.record("big", 500 * ls.MB, 4, 1250.0, ended=True)      # 2.5 s/MB, with the margin 3.125
+    log.record("tiny", 50 * ls.MB, 1, 500.0, ended=True)       # too small to measure the speed: not a sample
+    cap, s_per_mb = ls.osm_cap_for_run(1200 * ls.MB, 45 * 60)
+    assert s_per_mb == pytest.approx(3.125) and cap == int(2400 / 3.125 * ls.MB)
+    assert ls.clip_reserve_s(1000 * ls.MB) == pytest.approx(3125)
+    log.record("big", 600 * ls.MB, 8, 2400.0, ended=False)     # cut at the deadline after 2400 s: at least 4 s/MB
+    assert ls.ClipLog().s_per_mb() == pytest.approx(5.0)
 
 
 def test_fleet_main_writes_coverage_summary_and_ledger(ls, server, tmp_path, monkeypatch):
@@ -1215,6 +1474,7 @@ def test_fleet_main_writes_coverage_summary_and_ledger(ls, server, tmp_path, mon
     monkeypatch.setattr(ls, "clip_osm", fake_clip)
     th, _ = ls.guard.thresholds({"disk_start_gb": 0.001, "disk_stop_gb": 0.0005})
     monkeypatch.setattr(ls, "guard_thresholds", lambda: th)
+    monkeypatch.setattr(ls, "DISK_RESERVE_GB", 0.0)
     pinned, priority, top = fleet_files(tmp_path, [city("pin", 0)], ["cc"],
                                         [city("aa", 1, rank=1), city("cc", 2, rank=2), city("pin", 0, rank=3)])
     args = ["--fleet", "--sources", "osm", "--cities", pinned, "--priority", priority, "--top", top, "--margin-km", "0",
@@ -1225,6 +1485,10 @@ def test_fleet_main_writes_coverage_summary_and_ledger(ls, server, tmp_path, mon
     assert s["fleet"]["counts"] == {"covered": 0, "pending": 3, "deferred": 0} and s["fleet"]["total"] == 3
     assert s["fleet"]["active"] == ["pin", "cc"] and set(s["cities"]) == {"pin", "cc", "aa"}
     assert s["network24hBytes"] == s["networkBytesThisRun"] > 300_000 and s["network24hCapBytes"] == 8000 * 10 ** 6
+    # a 10-minute run plans extracts up to what a clip at 2 s/MB does in 10 - 5 minutes, not --max-download-mb
+    assert s["osmExtractCapBytes"] == 150 * 10 ** 6 and s["clipSecondsPerMb"] == 2.0 and s["extractsGivenUp"] == {}
+    assert any("extracts up to 150 MB" in n for n in s["notes"]) and s["fleet"]["extractCapBytes"] == 150 * 10 ** 6
+    assert json.load(open(ls.COVERAGE_FILE))["cities"]["cc"]["osmPlanned"]
     cov = json.load(open(ls.COVERAGE_FILE))
     assert cov["queue"] == {"pinned": 1, "priority": 1, "rank": 1} and cov["cities"]["cc"]["reasons"] == ["cost validation"]
     assert all(osm_entry(ls, c)["status"] == "done" for c in ("pin", "cc", "aa"))
