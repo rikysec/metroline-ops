@@ -82,7 +82,7 @@
         "--kept-cap-mb",
         "8000"
       ],
-      "note": "open data for the next layers (OSM from Geofabrik extracts, GHSL BUILT-S 2020/1975 + BUILT-H, GLO-30, WorldCover, Vs30, GEBCO) fetched and CLIPPED into the private state folder (layer_src/), nothing served; fleet: the 8 pinned cities, the validation cities of fleet/layer_priority.json, then the top-1000 by rank, 12 cities in progress at a time; <=2 GB of network per run and <=8 GB over any 24 hours, extracts <=1.2 GB (cities that need a larger one are deferred), kept clips <=8 GB (then no new city), disk gate guard start + 2x the file; every 3 hours when the guard lets it (never 03:15-06:30): the 8 GB/day cap is reached in about 4 runs"
+      "note": "open data for the next layers (OSM from Geofabrik extracts, GHSL BUILT-S 2020/1975 + BUILT-H, GLO-30, WorldCover, Vs30, GEBCO) fetched and CLIPPED into the private state folder (layer_src/), nothing served; fleet: the 8 pinned cities, the validation cities of fleet/layer_priority.json, then the top-1000 by rank, 12 cities in progress at a time; <=2 GB of network per run and <=8 GB over any 24 hours, extracts <=1.2 GB and no larger than a clip at the measured speed does in the run (cities that need a larger one are deferred; an extract whose clip never ends is given up for 30 days), kept clips <=8 GB and no new city once the disk would fall within 4 GB of the guard's start threshold (a started city is always finished), one extract on disk at a time, disk gate guard start + 2x the file; every 3 hours when the guard lets it (never 03:15-06:30): the 8 GB/day cap is reached in about 4 runs"
     }
   ]
 }
