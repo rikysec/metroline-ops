@@ -52,6 +52,7 @@ def far_window():
 class FakeProbe:
     """Stands in for guard.Probe: a healthy machine, with a scripted swap curve when asked."""
     swap_after_start = None   # MB added from the second sample on
+    disk_free_gb = 80.0
 
     def __init__(self, disk_path, *a, **k):
         self.n = 0
@@ -64,7 +65,7 @@ class FakeProbe:
         swap = 1000.0
         if FakeProbe.swap_after_start is not None and self.n > 2:
             swap += FakeProbe.swap_after_start
-        return {"t": time.time(), "disk_free_gb": 80.0, "mem_free_pct": 60.0, "pageouts": 777, "page_size": 4096,
+        return {"t": time.time(), "disk_free_gb": FakeProbe.disk_free_gb, "mem_free_pct": 60.0, "pageouts": 777, "page_size": 4096,
                 "swap_used_mb": swap, "load1": 0.5}
 
 
@@ -93,6 +94,7 @@ def agent(tmp_path, monkeypatch):
     assert ops.REPO == str(repo)
     monkeypatch.setattr(ops.guard, "Probe", FakeProbe)
     FakeProbe.swap_after_start = None
+    FakeProbe.disk_free_gb = 80.0
 
     def configure(jobs, guard_overrides=None):
         doc = {"jobs": jobs}
@@ -327,6 +329,34 @@ def test_public_doc_is_a_whitelist():
     sys.modules.pop("ops_agent", None)
 
 
+def test_layer_transients_are_freed_only_below_the_start_threshold(agent):
+    """No heavy job starts below the guard's disk threshold, so the layer sources job could never delete its own
+    transient files: the agent does, and touches nothing else."""
+    import fcntl
+    agent.configure([job("ok_job", "fleet/ok_job.py")])
+    src = agent.home / "state" / "layer_src"
+    for rel, size in (("_dl/region--region-261201.osm.pbf", 3000), ("_dl/other--other-261201.osm.pbf.part", 2000),
+                      ("_tiles/T1.zip", 1000), ("milano/osm.osm.pbf", 500), ("coverage.json", 10)):
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_bytes(b"x" * size)
+    assert agent.main([]) == 0                                  # 80 GB free: nothing touched
+    assert len(list((src / "_dl").iterdir())) == 2 and "layer_transients" not in read(agent.home / "state" / "state.json")
+    FakeProbe.disk_free_gb = 37.5                               # below the 38 GB start threshold
+    lock = open(src / ".lock", "w")                             # a layer_sources run holds its lock: not now
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert agent.main([]) == 0
+    assert len(list((src / "_dl").iterdir())) == 2
+    assert read(agent.home / "state" / "private_status.json")["layer_transients"]["skipped"].startswith("a layer_sources")
+    lock.close()
+    assert agent.main([]) == 0
+    assert list((src / "_dl").iterdir()) == [] and list((src / "_tiles").iterdir()) == []
+    assert (src / "milano" / "osm.osm.pbf").exists() and (src / "coverage.json").exists()     # the clips stay
+    freed = read(agent.home / "state" / "private_status.json")["layer_transients"]
+    assert freed["files"] == 3 and freed["freedBytes"] == 6000 and freed["freeGb"] == 37.5
+    pub = json.loads((agent.home / "data" / "demand" / "_ops" / "status.json").read_text())
+    assert "layer_transients" not in json.dumps(pub)                                          # private only
+
+
 def test_controllo_checks_this_copy(agent, capsys):
     agent.configure([job("ok_job", "fleet/ok_job.py"), job("ghost", "fleet/missing.py")])
     assert agent.main(["--controllo"]) == 1
@@ -363,8 +393,11 @@ def test_shipped_jobs_json():
     opts = dict(zip(layers["cmd"][3::2], (float(x) for x in layers["cmd"][4::2])))
     assert layers["timeout_minutes"] >= opts["--budget-minutes"] + 10            # room for the reports after the budget
     assert opts["--max-download-mb"] <= opts["--budget-mb"] <= opts["--net-cap-24h-mb"]
-    # the largest extract allowed is clipped within one run (2 s per MB, the clip reserve of layer_sources.py)
-    assert 2.0 * opts["--max-download-mb"] <= opts["--budget-minutes"] * 60
+    # the largest extract allowed is clipped within one run at the default clip speed, after the run's other work
+    # (layer_sources.osm_cap_for_run lowers the cap on its own when the speed measured on the server is slower)
+    sys.path.insert(0, os.path.join(ROOT, "fleet"))
+    ls = importlib.import_module("layer_sources")
+    assert ls.CLIP_S_PER_MB * opts["--max-download-mb"] <= opts["--budget-minutes"] * 60 - ls.CLIP_OVERHEAD_S
     # a run stays under an hour: the guard checks its whole window (now + timeout) against 03:15-06:30
     assert layers["timeout_minutes"] <= 60
     assert "fleet/layer_sources.py" in ops.HEAVY_SCRIPTS

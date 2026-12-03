@@ -11,7 +11,9 @@ repository runs nothing until it is deployed. Each tick:
      once (at-most-once: recorded and moved to <state>/commands/done/ before it starts).
   2. Runs the JOBS of jobs.json that are due (interval-based, one at a time, with a timeout and a lock). Heavy jobs
      ("heavy": true, and commands that run a fleet) start only when agent/guard.py lets them, and its sentinel stops
-     them under memory or disk pressure. Every job runs under `taskpolicy -b` at nice 15.
+     them under memory or disk pressure. Every job runs under `taskpolicy -b` at nice 15. (At the start of a tick
+     with the free disk below the guard's start threshold, the layer sources' transient files are deleted first:
+     no heavy job could run to delete them. See free_layer_transients.)
   3. Publishes two status files:
         <data>/_ops/status.json        PUBLIC, served as /demand/_ops/status.json (no-store): tick and heartbeat
                                         times, counts of baked/served cities and of the cities whose layer sources
@@ -56,6 +58,8 @@ PRIVATE_STATUS = os.path.join(STATE, "private_status.json")
 COMMANDS_INBOX = os.path.join(STATE, "commands", "inbox")
 COMMANDS_DONE = os.path.join(STATE, "commands", "done")
 GUARD_HISTORY = os.path.join(STATE, "guard_samples.json")
+LAYER_SRC = os.path.join(STATE, "layer_src")          # fleet/layer_sources.py: its transient files live in _dl, _tiles
+LAYER_TRANSIENT_DIRS = ("_dl", "_tiles")
 LOG = os.path.join(STATE, "agent.log")
 AGENT_VERSION = "2.0"
 PUBLIC_SCHEMA = 2
@@ -145,6 +149,40 @@ def cleanup_legacy_public() -> None:
         os.rmdir(jobs_dir)
     except OSError:
         pass
+
+
+def free_layer_transients(sample: dict, th: dict):
+    """Below the guard's start threshold no heavy job starts, so the layer sources job could never delete its own
+    transient files (a raw extract waiting for its clip, a .part, GHSL tiles: up to about 1.7 GB) and they would keep
+    the disk under the threshold for good. Then, and only then, the agent deletes them, unless a layer_sources run
+    holds its lock; they are fetched again when needed (a .part costs its bytes again). Nothing else is touched: the
+    clipped sources stay. Returns what it did, or None when nothing was due."""
+    free = sample.get("disk_free_gb") if isinstance(sample, dict) else None
+    if not isinstance(free, (int, float)) or free >= th["disk_start_gb"] or not os.path.isdir(LAYER_SRC):
+        return None
+    try:
+        lock = open(os.path.join(LAYER_SRC, ".lock"), "a")
+    except OSError:
+        return None
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"at": now_iso(), "freeGb": free, "skipped": "a layer_sources run holds its lock"}
+        freed, files = 0, 0
+        for sub in LAYER_TRANSIENT_DIRS:
+            d = os.path.join(LAYER_SRC, sub)
+            for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+                p = os.path.join(d, name)
+                try:
+                    if os.path.isfile(p) and not os.path.islink(p):
+                        size = os.path.getsize(p)
+                        os.remove(p)
+                        freed, files = freed + size, files + 1
+                except OSError:
+                    pass
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    return {"at": now_iso(), "freeGb": free, "files": files, "freedBytes": freed} if files else None
 
 
 # ------------------------------------------------------------------------------------------------- jobs
@@ -687,10 +725,19 @@ def main(argv=None) -> int:
     jobs_cfg = read_json(os.path.join(REPO, "jobs.json"), None)
     th, problems = guard.thresholds(jobs_cfg.get("guard") if isinstance(jobs_cfg, dict) else None)
     grd = Guard(th)
-    status = Status(grd.sample(), th, problems)
+    sample = grd.sample()
+    status = Status(sample, th, problems)
     status.priv["jobs"] = state.setdefault("jobs", {})
     status.publish()   # early heartbeat even if a job then runs for 50 minutes
     cleanup_legacy_public()
+    try:
+        freed = free_layer_transients(sample, th)
+    except Exception as e:  # noqa: BLE001
+        freed = {"at": now_iso(), "error": repr(e)[:200]}
+    if freed:
+        state["layer_transients"] = freed
+        log(f"layer sources transient files below the start threshold: {freed}")
+    status.priv["layer_transients"] = state.get("layer_transients")
     try:
         run_commands(state, status, state_path, grd)
         write_json_atomic(state_path, state)
