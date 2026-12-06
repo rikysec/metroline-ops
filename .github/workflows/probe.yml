@@ -1,0 +1,36 @@
+# The external probe of data.metroline.app (README, "The external probe").
+#
+# Every 15 minutes a GitHub-hosted runner reads two public addresses (probe/check.py). When the data host is down or
+# unhealthy the run fails, and GitHub's own "run failed" e-mail reaches the owner of this repository.
+# No secret, no permission, no third-party action, no personal data. Nothing here touches the server.
+name: probe
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"    # every 15 minutes, away from the top of the hour (GitHub's busiest moment)
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Fail on purpose, to check that the alert e-mail arrives"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  probe:
+    name: data.metroline.app
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch this repository with plain git (it is public, so no token and no action)
+        run: |
+          git -c init.defaultBranch=main init --quiet src
+          git -C src remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C src fetch --quiet --depth 1 origin "$GITHUB_SHA"
+          git -C src checkout --quiet FETCH_HEAD
+          echo "PROBE_LAST_COMMIT_EPOCH=$(git -C src log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Check the data host
+        env:
+          PROBE_TEST_ALERT: ${{ inputs.test_alert }}
+        run: python3 -B src/probe/check.py
