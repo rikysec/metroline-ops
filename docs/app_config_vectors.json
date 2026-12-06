@@ -1,0 +1,1470 @@
+{
+ "_doc": "Test vectors of the app config client rules (docs/APP_CONFIG.md). Every port runs them against its own implementation; tests/test_app_config.py runs them against the reference in fleet/app_config.py. A source of bytes is null (nothing), or an object with exactly one of: \"use\" (a document of \"docs\" by name), \"doc\" (a JSON value) or \"body\" (text, verbatim); with \"use\" or \"doc\" the bytes are the JSON serialisation of the value, followed by \"pad_bytes\" spaces when that key is present. In \"resolve\" the source keys sit beside the others; \"build\" null = the client has no build number; the result equals \"defaults\" with the keys of \"expect\" replaced. In \"choose\" the answer is which bytes are resolved: \"fetched\", \"cached\" or \"none\". In \"url\" the address asked for at unix time \"now_s\".",
+ "defaults": {
+  "update_required": false,
+  "min_build": 0,
+  "min_version": "",
+  "store_url": null,
+  "flags": {
+   "pro_engines": true,
+   "ridership_model": true,
+   "cost_engine": true,
+   "rewarded_ads": true,
+   "store": true
+  },
+  "message": null,
+  "updated": null
+ },
+ "docs": {
+  "initial": {
+   "schema": 1,
+   "updated": "2026-12-07",
+   "platforms": {
+    "ios": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": true,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+   },
+   "message": null
+  },
+  "forced_ios": {
+   "schema": 1,
+   "updated": "2027-01-15",
+   "platforms": {
+    "ios": {
+     "min_build": 12,
+     "min_version": "1.2",
+     "store_url": "https://apps.apple.com/app/id0000000000",
+     "flags": {}
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": true,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+   },
+   "message": {
+    "en": "Please update Metroline.",
+    "it": "Aggiorna Metroline."
+   }
+  },
+  "pro_off": {
+   "schema": 1,
+   "updated": "2027-02-01",
+   "platforms": {
+    "ios": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": false,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+   },
+   "message": null
+  },
+  "cost_off": {
+   "schema": 1,
+   "updated": "2027-02-02",
+   "platforms": {
+    "ios": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "cost_engine": false
+   },
+   "message": null
+  },
+  "pro_off_but_ios": {
+   "schema": 1,
+   "updated": "2027-02-03",
+   "platforms": {
+    "ios": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {
+      "pro_engines": true
+     }
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": false,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+   },
+   "message": null
+  },
+  "ads_off_ios_only": {
+   "schema": 1,
+   "updated": "2027-02-04",
+   "platforms": {
+    "ios": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {
+      "rewarded_ads": false,
+      "store": false
+     }
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": true,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+   },
+   "message": null
+  },
+  "messages": {
+   "schema": 1,
+   "updated": "2027-03-01",
+   "platforms": {
+    "ios": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {},
+     "message": {
+      "en": "Only on iPhone.",
+      "fr": "Seulement sur iPhone."
+     }
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {},
+     "message": null
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": true,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+   },
+   "message": {
+    "en": "Maintenance tonight.",
+    "it": "Manutenzione stanotte.",
+    "pt": "Manutenção hoje à noite.",
+    "pt-BR": "Manutenção hoje à noite (BR).",
+    "zh-Hant": "今晚維護。"
+   }
+  },
+  "unknown_keys": {
+   "schema": 1,
+   "updated": "2027-04-01",
+   "future_top_level": {
+    "a": 1
+   },
+   "platforms": {
+    "ios": {
+     "min_build": 3,
+     "min_version": "1.0.3",
+     "store_url": "https://apps.apple.com/app/id0000000000",
+     "flags": {
+      "future_switch": false
+     },
+     "future_key": [
+      1,
+      2
+     ]
+    },
+    "android": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "web": {
+     "min_build": 0,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    },
+    "visionos": {
+     "min_build": 99,
+     "min_version": "",
+     "store_url": null,
+     "flags": {}
+    }
+   },
+   "flags": {
+    "pro_engines": true,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true,
+    "future_switch": false
+   },
+   "message": null
+  }
+ },
+ "resolve": [
+  {
+   "name": "nothing downloaded and nothing cached",
+   "body": null,
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "the file as first published",
+   "use": "initial",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "updated": "2026-12-07"
+   }
+  },
+  {
+   "name": "not JSON",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": 99",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "an HTML error page",
+   "body": "<html><body>530</body></html>",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "empty body",
+   "body": "",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "a JSON array",
+   "body": "[{\"schema\": 1}]",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "a JSON string",
+   "body": "\"schema 1\"",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "unknown schema 2 is ignored, forced update included",
+   "doc": {
+    "schema": 2,
+    "updated": "2030-01-01",
+    "platforms": {
+     "ios": {
+      "min_build": 99,
+      "min_version": "9.9",
+      "store_url": "https://apps.apple.com/app/id0000000000",
+      "flags": {}
+     }
+    },
+    "flags": {
+     "pro_engines": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "schema as a string is ignored",
+   "doc": {
+    "schema": "1",
+    "platforms": {
+     "ios": {
+      "min_build": 99,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+     }
+    },
+    "flags": {
+     "store": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "schema true is ignored",
+   "doc": {
+    "schema": true,
+    "platforms": {
+     "ios": {
+      "min_build": 99,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+     }
+    },
+    "flags": {
+     "store": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "schema missing is ignored",
+   "doc": {
+    "platforms": {
+     "ios": {
+      "min_build": 99,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+     }
+    },
+    "flags": {
+     "store": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "schema 1.0 is schema 1",
+   "body": "{\"schema\": 1.0, \"updated\": \"2027-01-01\", \"flags\": {\"store\": false}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": true,
+     "rewarded_ads": true,
+     "store": false
+    },
+    "updated": "2027-01-01"
+   }
+  },
+  {
+   "name": "larger than 16384 bytes is ignored",
+   "use": "pro_off",
+   "pad_bytes": 17000,
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "just under the size limit is used",
+   "use": "pro_off",
+   "pad_bytes": 15000,
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": false,
+     "ridership_model": false,
+     "cost_engine": false,
+     "rewarded_ads": true,
+     "store": true
+    },
+    "updated": "2027-02-01"
+   }
+  },
+  {
+   "name": "build below the minimum must update",
+   "use": "forced_ios",
+   "platform": "ios",
+   "build": 11,
+   "languages": [
+    "it-IT"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 12,
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000",
+    "message": "Aggiorna Metroline.",
+    "updated": "2027-01-15"
+   }
+  },
+  {
+   "name": "build equal to the minimum runs",
+   "use": "forced_ios",
+   "platform": "ios",
+   "build": 12,
+   "languages": [
+    "it-IT"
+   ],
+   "expect": {
+    "update_required": false,
+    "min_build": 12,
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000",
+    "message": "Aggiorna Metroline.",
+    "updated": "2027-01-15"
+   }
+  },
+  {
+   "name": "build above the minimum runs",
+   "use": "forced_ios",
+   "platform": "ios",
+   "build": 40,
+   "languages": [
+    "it-IT"
+   ],
+   "expect": {
+    "update_required": false,
+    "min_build": 12,
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000",
+    "message": "Aggiorna Metroline.",
+    "updated": "2027-01-15"
+   }
+  },
+  {
+   "name": "another platform is not asked to update",
+   "use": "forced_ios",
+   "platform": "android",
+   "build": 1,
+   "languages": [
+    "it-IT"
+   ],
+   "expect": {
+    "message": "Aggiorna Metroline.",
+    "updated": "2027-01-15"
+   }
+  },
+  {
+   "name": "a client that does not know its own build is never asked to update",
+   "use": "forced_ios",
+   "platform": "ios",
+   "build": null,
+   "languages": [
+    "en-GB"
+   ],
+   "expect": {
+    "update_required": false,
+    "min_build": 12,
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000",
+    "message": "Please update Metroline.",
+    "updated": "2027-01-15"
+   }
+  },
+  {
+   "name": "min_build a string means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": \"12\", \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build negative means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": -1, \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build fractional means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": 12.5, \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build true means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": true, \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build above 2000000000 means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": 3000000000, \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build null means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": null, \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build an object means no minimum",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": {}, \"min_version\": \"1.2\", \"store_url\": \"https://apps.apple.com/app/id0000000000\"}}}",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_version": "1.2",
+    "store_url": "https://apps.apple.com/app/id0000000000"
+   }
+  },
+  {
+   "name": "min_build 12.0 is 12",
+   "body": "{\"schema\": 1, \"platforms\": {\"ios\": {\"min_build\": 12.0}}}",
+   "platform": "ios",
+   "build": 3,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 12
+   }
+  },
+  {
+   "name": "a store link that is not the platform's store is dropped, the update still applies",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "ios": {
+      "min_build": 12,
+      "min_version": "1.2",
+      "store_url": "https://example.com/app",
+      "flags": {}
+     }
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 12,
+    "min_version": "1.2"
+   }
+  },
+  {
+   "name": "the other platform's store link is dropped too",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "ios": {
+      "min_build": 12,
+      "min_version": "1.2",
+      "store_url": "https://play.google.com/store/apps/details?id=app.example",
+      "flags": {}
+     }
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 12,
+    "min_version": "1.2"
+   }
+  },
+  {
+   "name": "a store link that is not a string is dropped; min_version that is not a string is empty",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "android": {
+      "min_build": 5,
+      "min_version": 1.2,
+      "store_url": [
+       "x"
+      ]
+     }
+    }
+   },
+   "platform": "android",
+   "build": 4,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 5
+   }
+  },
+  {
+   "name": "android store link",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "android": {
+      "min_build": 5,
+      "min_version": "1.1",
+      "store_url": "https://play.google.com/store/apps/details?id=app.example",
+      "flags": {}
+     }
+    }
+   },
+   "platform": "android",
+   "build": 5,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "min_build": 5,
+    "min_version": "1.1",
+    "store_url": "https://play.google.com/store/apps/details?id=app.example"
+   }
+  },
+  {
+   "name": "web reloads from the site",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "web": {
+      "min_build": 7,
+      "min_version": "2027.03",
+      "store_url": "https://metroline.app/play",
+      "flags": {}
+     }
+    }
+   },
+   "platform": "web",
+   "build": 6,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 7,
+    "min_version": "2027.03",
+    "store_url": "https://metroline.app/play"
+   }
+  },
+  {
+   "name": "master switch off turns both Pro engines off",
+   "use": "pro_off",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": false,
+     "ridership_model": false,
+     "cost_engine": false,
+     "rewarded_ads": true,
+     "store": true
+    },
+    "updated": "2027-02-01"
+   }
+  },
+  {
+   "name": "one engine off, absent switches keep their defaults",
+   "use": "cost_off",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": false,
+     "rewarded_ads": true,
+     "store": true
+    },
+    "updated": "2027-02-02"
+   }
+  },
+  {
+   "name": "a platform override wins over the top level",
+   "use": "pro_off_but_ios",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "updated": "2027-02-03"
+   }
+  },
+  {
+   "name": "the override does not leak to the other platforms",
+   "use": "pro_off_but_ios",
+   "platform": "android",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": false,
+     "ridership_model": false,
+     "cost_engine": false,
+     "rewarded_ads": true,
+     "store": true
+    },
+    "updated": "2027-02-03"
+   }
+  },
+  {
+   "name": "switches off on one platform only",
+   "use": "ads_off_ios_only",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": true,
+     "rewarded_ads": false,
+     "store": false
+    },
+    "updated": "2027-02-04"
+   }
+  },
+  {
+   "name": "the same file on another platform",
+   "use": "ads_off_ios_only",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "updated": "2027-02-04"
+   }
+  },
+  {
+   "name": "switches that are not booleans keep their defaults",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "ios": {
+      "flags": {
+       "store": "false",
+       "rewarded_ads": null
+      }
+     }
+    },
+    "flags": {
+     "pro_engines": 0,
+     "cost_engine": "off",
+     "ridership_model": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": false,
+     "cost_engine": true,
+     "rewarded_ads": true,
+     "store": true
+    }
+   }
+  },
+  {
+   "name": "flags that is not an object keeps every default",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "ios": {
+      "flags": [
+       false
+      ]
+     }
+    },
+    "flags": "pro_engines=false"
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "a platform override that is not a boolean falls back to the top level",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "ios": {
+      "flags": {
+       "store": "yes"
+      }
+     }
+    },
+    "flags": {
+     "store": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": true,
+     "rewarded_ads": true,
+     "store": false
+    }
+   }
+  },
+  {
+   "name": "unknown keys, switches and platforms are ignored",
+   "use": "unknown_keys",
+   "platform": "ios",
+   "build": 2,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "update_required": true,
+    "min_build": 3,
+    "min_version": "1.0.3",
+    "store_url": "https://apps.apple.com/app/id0000000000",
+    "updated": "2027-04-01"
+   }
+  },
+  {
+   "name": "an unknown platform name gets no minimum but the top-level switches",
+   "use": "pro_off",
+   "platform": "visionos",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": false,
+     "ridership_model": false,
+     "cost_engine": false,
+     "rewarded_ads": true,
+     "store": true
+    },
+    "updated": "2027-02-01"
+   }
+  },
+  {
+   "name": "platforms missing: top-level switches and message still apply",
+   "doc": {
+    "schema": 1,
+    "updated": "2027-05-01",
+    "flags": {
+     "rewarded_ads": false
+    },
+    "message": {
+     "en": "Hello."
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": true,
+     "rewarded_ads": false,
+     "store": true
+    },
+    "message": "Hello.",
+    "updated": "2027-05-01"
+   }
+  },
+  {
+   "name": "platforms that is not an object",
+   "doc": {
+    "schema": 1,
+    "platforms": [
+     {
+      "min_build": 9,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+     }
+    ],
+    "flags": {
+     "store": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": true,
+     "rewarded_ads": true,
+     "store": false
+    }
+   }
+  },
+  {
+   "name": "a platform that is not an object",
+   "doc": {
+    "schema": 1,
+    "platforms": {
+     "ios": 9
+    },
+    "flags": {
+     "store": false
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {
+    "flags": {
+     "pro_engines": true,
+     "ridership_model": true,
+     "cost_engine": true,
+     "rewarded_ads": true,
+     "store": false
+    }
+   }
+  },
+  {
+   "name": "updated that is not a string is unknown",
+   "doc": {
+    "schema": 1,
+    "updated": 20270101
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "message in the first preferred language",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "it-IT",
+    "en"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Manutenzione stanotte."
+   }
+  },
+  {
+   "name": "message falls back to English",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "de-DE"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Maintenance tonight."
+   }
+  },
+  {
+   "name": "no preferred language at all: English",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Maintenance tonight."
+   }
+  },
+  {
+   "name": "exact regional tag wins",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "pt-BR"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Manutenção hoje à noite (BR)."
+   }
+  },
+  {
+   "name": "regional tag falls back to its language",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "pt-PT"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Manutenção hoje à noite."
+   }
+  },
+  {
+   "name": "tags compare without case, underscore as hyphen, longest prefix first",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "zh_Hant_TW"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "今晚維護。"
+   }
+  },
+  {
+   "name": "the second preferred language is tried before English",
+   "use": "messages",
+   "platform": "web",
+   "build": 1,
+   "languages": [
+    "de",
+    "it"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Manutenzione stanotte."
+   }
+  },
+  {
+   "name": "a platform message replaces the top-level one",
+   "use": "messages",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "fr-CA"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Seulement sur iPhone."
+   }
+  },
+  {
+   "name": "a platform message is resolved on its own table",
+   "use": "messages",
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "it"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Only on iPhone."
+   }
+  },
+  {
+   "name": "a null platform message inherits the top-level one",
+   "use": "messages",
+   "platform": "android",
+   "build": 1,
+   "languages": [
+    "it"
+   ],
+   "expect": {
+    "updated": "2027-03-01",
+    "message": "Manutenzione stanotte."
+   }
+  },
+  {
+   "name": "no English and no match: no message",
+   "doc": {
+    "schema": 1,
+    "message": {
+     "it": "Ciao."
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "fr"
+   ],
+   "expect": {}
+  },
+  {
+   "name": "empty and non-text entries are skipped",
+   "doc": {
+    "schema": 1,
+    "message": {
+     "it": "   ",
+     "fr": 5,
+     "en": "  Hello.  "
+    }
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "it",
+    "fr"
+   ],
+   "expect": {
+    "message": "Hello."
+   }
+  },
+  {
+   "name": "message that is not an object",
+   "doc": {
+    "schema": 1,
+    "message": "Hello."
+   },
+   "platform": "ios",
+   "build": 1,
+   "languages": [
+    "en"
+   ],
+   "expect": {}
+  }
+ ],
+ "choose": [
+  {
+   "name": "a usable download wins over the cached copy",
+   "fetched": {
+    "use": "pro_off"
+   },
+   "cached": {
+    "use": "initial"
+   },
+   "cached_age_s": 60,
+   "expect": "fetched"
+  },
+  {
+   "name": "first launch online",
+   "fetched": {
+    "use": "initial"
+   },
+   "cached": null,
+   "cached_age_s": null,
+   "expect": "fetched"
+  },
+  {
+   "name": "first launch offline: nothing, the app starts with the defaults",
+   "fetched": null,
+   "cached": null,
+   "cached_age_s": null,
+   "expect": "none"
+  },
+  {
+   "name": "offline with a cached copy",
+   "fetched": null,
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": 3600,
+   "expect": "cached"
+  },
+  {
+   "name": "cached copy exactly 7 days old is still honoured",
+   "fetched": null,
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": 604800,
+   "expect": "cached"
+  },
+  {
+   "name": "cached copy older than 7 days is dropped",
+   "fetched": null,
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": 604801,
+   "expect": "none"
+  },
+  {
+   "name": "a malformed download falls back to the cached copy",
+   "fetched": {
+    "body": "<html>530</html>"
+   },
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": 10,
+   "expect": "cached"
+  },
+  {
+   "name": "an unknown schema falls back to the cached copy",
+   "fetched": {
+    "doc": {
+     "schema": 2
+    }
+   },
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": 10,
+   "expect": "cached"
+  },
+  {
+   "name": "an oversized download falls back to the cached copy",
+   "fetched": {
+    "use": "initial",
+    "pad_bytes": 17000
+   },
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": 10,
+   "expect": "cached"
+  },
+  {
+   "name": "a malformed download and no cached copy",
+   "fetched": {
+    "body": "nope"
+   },
+   "cached": null,
+   "cached_age_s": null,
+   "expect": "none"
+  },
+  {
+   "name": "cached copy of unknown age is dropped",
+   "fetched": null,
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": null,
+   "expect": "none"
+  },
+  {
+   "name": "clock set back: a negative age is not older than 7 days",
+   "fetched": null,
+   "cached": {
+    "use": "pro_off"
+   },
+   "cached_age_s": -500,
+   "expect": "cached"
+  },
+  {
+   "name": "a cached copy that is not usable is dropped",
+   "fetched": null,
+   "cached": {
+    "body": "{}"
+   },
+   "cached_age_s": 5,
+   "expect": "none"
+  }
+ ],
+ "url": [
+  {
+   "now_s": 0,
+   "expect": "https://data.metroline.app/demand/app_config.json?t=0"
+  },
+  {
+   "now_s": 1796601600,
+   "expect": "https://data.metroline.app/demand/app_config.json?t=5988672"
+  },
+  {
+   "now_s": 1796601899,
+   "expect": "https://data.metroline.app/demand/app_config.json?t=5988672"
+  },
+  {
+   "now_s": 1796601900,
+   "expect": "https://data.metroline.app/demand/app_config.json?t=5988673"
+  }
+ ]
+}

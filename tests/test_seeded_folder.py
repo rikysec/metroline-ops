@@ -223,11 +223,13 @@ class _Caddy(BaseHTTPRequestHandler):
     style = "kit"
 
     def do_GET(self):
-        sec = {"X-Content-Type-Options": "nosniff"} if self.style == "kit" else {}
-        if self.path == "/demand/cities.json":
+        sec = {"X-Content-Type-Options": "nosniff"} if self.style != "october" else {}
+        served = ["/demand/cities.json"] + ([] if self.style == "no_app_config" else ["/demand/app_config.json"])
+        if self.path in served:
             code, cache = 200, "public, max-age=86400, stale-if-error=604800"
+            sec["Content-Type"] = "application/json; charset=utf-8"
         else:
-            code, cache = 404, "no-store" if self.style == "kit" else "public, max-age=86400"
+            code, cache = 404, "public, max-age=86400" if self.style == "october" else "no-store"
         self.send_response(code)
         self.send_header("Cache-Control", cache)
         for k, v in sec.items():
@@ -239,10 +241,11 @@ class _Caddy(BaseHTTPRequestHandler):
         pass
 
 
-@pytest.mark.parametrize("style", ["kit", "october"])
+@pytest.mark.parametrize("style", ["kit", "october", "no_app_config"])
 def test_health_against_the_kit_caddy_and_the_october_one(tmp_path, style):
-    """The kit's Caddyfile passes; the October 2026 one (public max-age on every answer, no nosniff) fails three
-    header checks: that is why the job is ko on a host still running it. A system proxy is never used for loopback."""
+    """The kit's Caddyfile passes; the October 2026 one (public max-age on every answer, no nosniff) fails four
+    header checks: that is why the job is ko on a host still running it. A host that does not serve the app config
+    file (the job app_config publishes it before this one runs) fails one. A system proxy is never used for loopback."""
     handler = type("H", (_Caddy,), {"style": style})
     srv = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -256,11 +259,17 @@ def test_health_against_the_kit_caddy_and_the_october_one(tmp_path, style):
                            capture_output=True, text=True, timeout=60)
         out = json.loads((home / "state" / "health.json").read_text())
         assert out["caddy_local"] == 200
+        assert out["files"]["app_config"] is False                          # nothing in the served folder here
         if style == "kit":
             assert r.returncode == 0 and out["caddy_headers"] == [], r.stdout
+        elif style == "no_app_config":
+            assert r.returncode == 1 and out["caddy_headers"] == [
+                "app_config.json answered 404 instead of 200 (the job app_config publishes it)"]
         else:
-            assert r.returncode == 1 and len(out["caddy_headers"]) == 3
+            assert r.returncode == 1 and len(out["caddy_headers"]) == 4
             joined = " ".join(out["caddy_headers"])
-            assert "nosniff" in joined and "404 without no-store" in joined and "_ops/status.json without no-store" in joined
+            assert "cities.json without X-Content-Type-Options: nosniff" in joined and "404 without no-store" in joined
+            assert "_ops/status.json without no-store" in joined
+            assert "app_config.json without X-Content-Type-Options: nosniff" in joined
     finally:
         srv.shutdown()

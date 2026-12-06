@@ -3,6 +3,8 @@
 The Metroline app downloads its demand data (GHSL grids, terrain, points of interest) from
 `https://data.metroline.app/demand/…`: static files served by Caddy on a home server, behind a Cloudflare Tunnel.
 This repository holds the scripts that bake those files and the small agent that schedules them on the server.
+It also holds the one file the apps read at launch, with the minimum build and the emergency switches
+([The app config file](#the-app-config-file)).
 Only scripts, city lists and job tables live here — no secrets, no server names, no logs — so it can stay public.
 
 ## Operating model (since November 2026)
@@ -34,6 +36,7 @@ until they are deleted from the repository; do not use them.
 | `agent/guard.py` | imported by the agent | start gate and sentinel of the heavy jobs (below) |
 | `agent/health.py` | job `health` | local Caddy answers with the right cache headers; served file counts |
 | `jobs.json` | release | the job table (cadence, timeout, heavy, guard thresholds) |
+| `app_config.json`, `fleet/publish_app_config.py` | release, job `app_config` | the file the apps read at launch (minimum build, emergency switches) and the job that publishes it (below) |
 | `fleet/mtl_paths.py` | imported by everything | the one place where paths are decided (environment variables below) |
 | `fleet/*.py` | jobs | the bakes (POI, GHSL grids and terrain, pinned terrain) and the layer sources (fetch and clip only) |
 | `~/mtld/state/` | private | job state, logs, Overpass cache (14 days), GHSL tile cache (≤ 3 GB), `worldbank.json`, `private_status.json`, command inbox, `layer_src/` (clipped open data, below) |
@@ -52,7 +55,8 @@ Caddy, the tunnel or launchd, or reads a secret.
 
 | Job | Every | Heavy | What |
 |---|---|---|---|
-| `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`; file counts |
+| `app_config` | every tick | no | validates the repository's `app_config.json` and publishes its canonical form as `app_config.json` when the served file is missing or different; first in the list, so a deploy changes the file before anything else runs ([below](#the-app-config-file)) |
+| `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`, 200 as cacheable JSON with `nosniff` on `app_config.json`; file counts |
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
 | `heritage_fleet` | 1 day | no | `--budget-minutes 20 --max-cities 12 --max-queries 20 --refresh-days 180`: the heritage layer of the 1000 cities for the Pro cost engine (below): the shipped seed published without network when a file is missing, then a slow Wikidata refresh (≤ 20 SPARQL requests a run) |
 | `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use |
@@ -92,7 +96,10 @@ tiles: up to ≈ 1.7 GB): at the start of a tick with less than 38 GB free the a
 * **Public**, `https://data.metroline.app/demand/_ops/status.json` (served with `no-store`): `schema`, `tick`,
   `heartbeat` (refreshed every 5 minutes even during a long job: older than 30 minutes means the server or the
   agent is down), `cities` (baked/total per fleet, served file counts, and for the layer sources
-  `{"covered", "pending", "deferred", "total"}`) and `jobs` (`ok`/`ko` of the last run per job). Nothing about the
+  `{"covered", "pending", "deferred", "total"}`), `jobs` (the last run of each job: `ok`, `ko`, or `paused` when
+  the guard's sentinel stopped it, which is by design and ends at the job's next run) and `app_config` (`schema`,
+  `updated` and `sha12`, the first 12 hex digits of the SHA-256 of the app config file being served; absent while
+  its job has not left a valid file in place). Nothing about the
   machine: no host name, OS version, architecture, disk, memory or swap; no byte counts.
   `curl -s "https://data.metroline.app/demand/_ops/status.json?t=$(date +%s)" | python3 -m json.tool`
 * **Private**, `~/mtld/state/private_status.json` on the server, read over ssh (`deploy-dati.sh --controllo`):
@@ -106,6 +113,63 @@ tiles: up to ≈ 1.7 GB): at the start of a tick with less than 38 GB free the a
 `~/mtld/state/commands/inbox/` and starts a tick. It runs once (keyed by file name, `id` and `nonce`; moved to
 `commands/done/` before it starts), through the guard when it runs a fleet, and its result appears under `commands`
 in the private status. To run it again, change the `nonce`.
+
+## The app config file
+
+`https://data.metroline.app/demand/app_config.json` is what the apps (iOS, Android, Web) read at launch: per
+platform the minimum build that may still run, and a few emergency switches. The contract — keys, switches, what a
+client must do, test vectors for the three ports — is in [`docs/APP_CONFIG.md`](docs/APP_CONFIG.md); the same rules
+in code are `fleet/app_config.py`.
+
+* **Source of truth:** `app_config.json` at the root of this repository. As shipped: no minimum build, every switch
+  at its default, no message.
+* **Publication:** the job `app_config` (`fleet/publish_app_config.py`) runs first at every tick. It validates the
+  source, builds the canonical served form (known keys only, every switch spelt out, comment keys dropped) and
+  replaces the served file atomically when it is missing or different. A deploy of this repository is all it takes.
+* **Fail-open:** an app that cannot download the file, or receives anything it does not understand, behaves as if
+  there were no minimum and every switch were at its default. So nothing here can lock players out by accident —
+  and an invalid file must never be published, because it would silently lift every restriction. Hence the strict
+  validation (unknown or misspelt keys, duplicate keys, wrong types, a forced update without a store link are all
+  refused) in the tests, in the deploy check (`ops_agent.py --controllo`, before the release goes live) and in the
+  job itself, which then publishes nothing and leaves the served file as it was.
+* **Freshness:** the apps ask for `app_config.json?t=<unix time // 300>`. Every 5 minutes is a new address for the
+  CDN, so a change reaches the players within 5 minutes whatever the CDN caches, and a "not found" cached before
+  the first publication cannot hide the file. Nothing has to be purged at the CDN. The address without `?t=` may be
+  up to a day old: by hand always add `?t=$(date +%s)`.
+* **Status:** the public status carries `jobs.app_config` and `app_config: {schema, updated, sha12}`; the external
+  probe compares that hash with the file the CDN serves.
+
+### How to force an update / flip a switch
+
+1. **Edit `app_config.json`.**
+   * Force an update on one platform: under `platforms`, set that platform's `min_build` to the first build that is
+     fine (every lower build must update), `min_version` to its version name and `store_url` to its store page
+     (`https://apps.apple.com/…` for `ios`, `https://play.google.com/store/apps/details?id=…` for `android`,
+     `https://metroline.app/…` for `web`).
+   * Flip a switch for everybody: under `flags`, set it to `false` (`pro_engines`: the apps fall back to the base
+     plan's engines; `ridership_model`, `cost_engine`: one Pro engine only; `rewarded_ads`; `store`). For one
+     platform only: the same key under that platform's own `flags`.
+   * Optional `message` for the players: `{"en": "…", "it": "…"}` (`en` is required), or `null`.
+   * Set `updated` to today's date. Leave `schema` alone.
+2. **Check it:** `python3 fleet/publish_app_config.py --check` prints the file that would be served, or what is
+   wrong; `python3 -m pytest -q tests/test_app_config.py` runs the same checks the deploy runs.
+3. **Commit and push:** `git add app_config.json && git commit -m "app config: <what and why>" && git push`.
+4. **Deploy:** `server/server-mac/deploy-dati.sh` from the app repository. The job publishes the file in the first
+   tick of the new release, normally within the minute the deploy waits for. If a long job is running the deploy
+   does not interrupt it and the new release starts at the next tick, which can be more than an hour away: in an
+   emergency run `METROLINE_DEPLOY_RIAVVIA=1 server/server-mac/deploy-dati.sh`, which restarts the tick at once (the
+   fleets resume per city).
+5. **Verify from outside:**
+   ```
+   curl -s -A "Mozilla/5.0" "https://data.metroline.app/demand/app_config.json?t=$(date +%s)"
+   curl -s -A "Mozilla/5.0" "https://data.metroline.app/demand/_ops/status.json?t=$(date +%s)"
+   ```
+   The first prints the new file; in the second `jobs.app_config` is `ok` and `app_config.updated` is the new date.
+   (`-A`: the CDN refuses the default User-Agent of some HTTP libraries.) If the first still shows the old file,
+   the job has not run yet: look again after the next tick (at most 10 minutes), or see `deploy-dati.sh --controllo`.
+
+Players get the change at their next launch, at most 5 minutes after the file is published. An app that is open
+keeps what it read until then. To undo: `git revert` the commit, push, deploy, verify.
 
 ## The POI fleet
 
@@ -329,7 +393,10 @@ demand/heritage_cities.json            heritage catalogue (layer, stamp, per-cit
 demand/heritage_<id>.json.gz           heritage layer of a city, 0.1-3.3 KB (schemaVersion 1, "The heritage layer" above)
 demand/cities.json                     GHSL catalogue (CityInfo): the 8 hand-baked cities + every city baked by the GHSL fleet
 demand/grid_<id>.json.gz, terrain_<id>.json.gz   one pair per baked city
-demand/_ops/status.json                public status: tick, heartbeat, counts, ok/ko per job
+demand/app_config.json                 what the apps read at launch: minimum build per platform, emergency switches,
+                                       optional message (schema 1, ~0.6 KB, docs/APP_CONFIG.md)
+demand/_ops/status.json                public status: tick, heartbeat, counts, ok/ko/paused per job, the app config
+                                       file being served
 ```
 
 Caddy serves only `.json` and `.json.gz` names under `/demand/` (plus `_ops/status.json`), with fixed content types,
@@ -361,7 +428,8 @@ guard.
   the refusal and exits with 3 (`ko` in the status); every baked file stays served.
 
 `publish_pinned_terrain.py` already only writes a pinned terrain that is missing or different from
-`fleet/pinned_terrain/`, after checking it against the served grid; `health.py` writes only the private
+`fleet/pinned_terrain/`, after checking it against the served grid; `publish_app_config.py` only writes an
+`app_config.json` that is missing or different from the repository's; `health.py` writes only the private
 `health.json`; the agent writes only `_ops/status.json`. A seeded folder needs nothing else.
 
 `health.py` checks the cache headers of the server kit's Caddyfile: a host still running the October 2026
@@ -371,9 +439,16 @@ Caddyfile (`public, max-age=86400` on every answer, 404s included, no `nosniff`)
 
 `python3 -m pytest tests` (pytest, standard library otherwise): the guard (parsers of the macOS tools, gate, pageout
 rate on both sides of the threshold, night window, pageout history, sentinel), the agent on a throw-away copy
-(public/private split, `DEPLOYED`, heavy jobs stopped by the sentinel, command inbox), the shipped `jobs.json`, the
-paths of every script and the pinned lock; a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps)
-and `health.py` against both Caddyfiles.
+(public/private split, `DEPLOYED`, heavy jobs stopped by the sentinel and shown as `paused`, command inbox, the
+app config entry of the public status, a copy with an invalid `app_config.json` refused by `--controllo`), the
+shipped `jobs.json`, the paths of every script and the pinned lock; a seeded folder (adoption, bake-version rule,
+catalogue guard, POI stamps) and `health.py` against both Caddyfiles and a host without the app config file.
+
+`tests/test_app_config.py`: the shipped `app_config.json` (valid, no minimum, every switch at its default, no
+message), everything the validator refuses, the canonical served form, the client rules against
+`docs/app_config_vectors.json` (fail-open on any bytes, minimum build, switches and overrides, message languages,
+cached copy, the address), the job as a subprocess (publishes once, replaces on change, publishes nothing from an
+invalid source), its place in `jobs.json`, and that `docs/APP_CONFIG.md` names every key and switch the code knows.
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use

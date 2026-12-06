@@ -2,6 +2,17 @@
   "_doc": "Jobs the data agent (agent/ops_agent.py) runs on its own, in this order, one at a time. every_minutes = cadence; timeout_minutes = hard stop; cmd relative to the repository, python3 = the agent's interpreter (the deployed Python 3.11 environment). heavy = started only when agent/guard.py lets it (start gate) and watched by its sentinel; guard_retry_minutes = after a sentinel stop, try again that much later instead of waiting the whole interval. Every job runs under taskpolicy -b at nice 15. guard = optional threshold overrides (see agent/guard.py DEFAULTS). Changes take effect with the next deploy of this repository: nothing is pulled from GitHub.",
   "jobs": [
     {
+      "id": "app_config",
+      "enabled": true,
+      "every_minutes": 1,
+      "timeout_minutes": 1,
+      "cmd": [
+        "python3",
+        "fleet/publish_app_config.py"
+      ],
+      "note": "the file the apps read at launch (minimum build, emergency switches; docs/APP_CONFIG.md): validates the repository's app_config.json and publishes its canonical form as app_config.json in the served folder when missing or different; due at every tick (every_minutes 1), first in the list so that a deploy changes the file before anything else runs and the health job finds it; an invalid source publishes nothing and leaves the served file as it is"
+    },
+    {
       "id": "health",
       "enabled": true,
       "every_minutes": 10,
@@ -10,7 +21,7 @@
         "python3",
         "agent/health.py"
       ],
-      "note": "local Caddy answers with the right cache headers, served file counts (heartbeat of status.json)"
+      "note": "local Caddy answers with the right cache headers (a served file, a missing one, the status file, the app config file), served file counts (heartbeat of status.json)"
     },
     {
       "id": "pinned_terrain",

@@ -1,0 +1,33 @@
+{
+  "_doc": "Source of truth of https://data.metroline.app/demand/app_config.json, the file the apps read at launch (contract: docs/APP_CONFIG.md; how to change it: README, 'How to force an update / flip a switch'). platforms.<ios|android|web>: min_build (0 = no minimum; an app whose build is lower must update), min_version (the version name shown to the player), store_url (null, or the store page: required when min_build is above 0), flags (overrides of the switches for that platform only). flags: the emergency switches, true = normal, false = off (pro_engines false = the apps fall back to the base plan's engines). message: null, or {\"en\": \"...\", \"it\": \"...\"} with \"en\" always present. updated: the date of the last change. Keys starting with '_' are not served. Never change schema.",
+  "schema": 1,
+  "updated": "2026-12-07",
+  "platforms": {
+    "ios": {
+      "min_build": 0,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+    },
+    "android": {
+      "min_build": 0,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+    },
+    "web": {
+      "min_build": 0,
+      "min_version": "",
+      "store_url": null,
+      "flags": {}
+    }
+  },
+  "flags": {
+    "pro_engines": true,
+    "ridership_model": true,
+    "cost_engine": true,
+    "rewarded_ads": true,
+    "store": true
+  },
+  "message": null
+}

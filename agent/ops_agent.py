@@ -17,7 +17,8 @@ repository runs nothing until it is deployed. Each tick:
   3. Publishes two status files:
         <data>/_ops/status.json        PUBLIC, served as /demand/_ops/status.json (no-store): tick and heartbeat
                                         times, counts of baked/served cities and of the cities whose layer sources
-                                        are covered, ok/ko per job. Nothing about the machine.
+                                        are covered, ok/ko/paused per job, the app config file being served
+                                        (schema, date, hash). Nothing about the machine.
         <state>/private_status.json    PRIVATE (read over ssh): deployed commit, launch, machine, guard decisions,
                                         jobs, commands, errors, fleet summaries, health.
      Logs (agent.log, job_<id>.log) stay in <state>; none is served.
@@ -27,8 +28,8 @@ only under <state> and <data>/_ops; never reads nor writes a secret. Any failure
 and the next tick retries.
 
     python3 agent/ops_agent.py              one tick
-    python3 agent/ops_agent.py --controllo  check this copy (paths, DEPLOYED, jobs.json, sources, guard probe) and
-                                            print JSON; changes nothing; exit 1 on an error
+    python3 agent/ops_agent.py --controllo  check this copy (paths, DEPLOYED, jobs.json, app_config.json, sources,
+                                            guard probe) and print JSON; changes nothing; exit 1 on an error
 """
 from __future__ import annotations
 
@@ -383,12 +384,16 @@ def _count(v) -> bool:
 
 
 def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, layer_summary=None,
-               heritage_summary=None) -> dict:
-    """The PUBLIC status: times, counts and ok/ko — built from a whitelist, so nothing else can leak into it."""
+               heritage_summary=None, app_summary=None) -> dict:
+    """The PUBLIC status: times, counts and ok/ko — built from a whitelist, so nothing else can leak into it.
+    A job is `ok` when its last run ended with 0, `paused` when the guard's sentinel stopped it (by design: the
+    other service comes first; the job resumes at its next run) and `ko` otherwise. `app_config` appears when the
+    last run of the app config job left the file in place: its schema, date and the first 12 hex digits of its
+    SHA-256, so that anyone outside can tell whether the CDN serves that very file."""
     jobs = {}
     for jid, js in (jobs_state or {}).items():
         if isinstance(js, dict) and isinstance(js.get("last_rc"), int) and re.fullmatch(r"[a-z0-9_]{1,40}", str(jid)):
-            jobs[str(jid)] = "ok" if js["last_rc"] == 0 else "ko"
+            jobs[str(jid)] = "ok" if js["last_rc"] == 0 else "paused" if js.get("last_stop") == "guard" else "ko"
     cities = {}
     for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary), ("heritage_fleet", heritage_summary)):
         if isinstance(s, dict) and isinstance(s.get("baked"), int) and isinstance(s.get("total"), int):
@@ -404,7 +409,13 @@ def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, l
         served = {k: files[k] for k in ("grid", "terrain", "poi", "heritage") if isinstance(files.get(k), int) and not isinstance(files.get(k), bool)}
         if served:
             cities["served"] = served
-    return {"schema": PUBLIC_SCHEMA, "tick": tick, "heartbeat": heartbeat, "cities": cities, "jobs": jobs}
+    doc = {"schema": PUBLIC_SCHEMA, "tick": tick, "heartbeat": heartbeat, "cities": cities, "jobs": jobs}
+    if isinstance(app_summary, dict) and app_summary.get("action") in ("unchanged", "published", "replaced"):
+        schema, updated, sha = app_summary.get("schema"), app_summary.get("updated"), app_summary.get("sha12")
+        if _count(schema) and isinstance(updated, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?", updated) \
+                and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{12}", sha):
+            doc["app_config"] = {"schema": schema, "updated": updated, "sha12": sha}
+    return doc
 
 
 class Status:
@@ -424,6 +435,7 @@ class Status:
         self.priv["grid_fleet"] = read_json(os.path.join(STATE, "ghsl_fleet_summary.json"), None)
         self.priv["layer_sources"] = read_json(os.path.join(STATE, "layer_sources_summary.json"), None)
         self.priv["heritage_fleet"] = read_json(os.path.join(STATE, "heritage_fleet_summary.json"), None)
+        self.priv["app_config"] = read_json(os.path.join(STATE, "app_config_summary.json"), None)
         self.priv["health"] = read_json(os.path.join(STATE, "health.json"), None)
 
     def publish(self):
@@ -434,7 +446,8 @@ class Status:
         os.makedirs(OPS_PUB, exist_ok=True)
         write_json_atomic(PUBLIC_STATUS, public_doc(self.tick, heartbeat, self.priv["jobs"], self.priv["fleet"],
                                                     self.priv["grid_fleet"], self.priv["health"],
-                                                    self.priv["layer_sources"], self.priv["heritage_fleet"]))
+                                                    self.priv["layer_sources"], self.priv["heritage_fleet"],
+                                                    self.priv["app_config"]))
 
 
 # ------------------------------------------------------------------------------------------------- guard glue
@@ -533,11 +546,13 @@ def run_jobs(state: dict, jobs_cfg, status: Status, deadline: float, grd: Guard)
                 js["status"] = f"stopped by the guard: {sentinel.stop_reason}"
                 js["guard_stops"] = int(js.get("guard_stops", 0)) + 1
                 js["last_guard_stop"] = {"at": now_iso(), "reason": sentinel.stop_reason, "measured": sentinel.stop_sample}
+                js["last_stop"] = "guard"     # public status: `paused`, not `ko`, until the job runs again
                 retry = job.get("guard_retry_minutes")
                 if isinstance(retry, (int, float)) and not isinstance(retry, bool) and retry > 0:
                     js["retry_after_epoch"] = time.time() + float(retry) * 60
             else:
                 js["status"] = "ok" if rc == 0 else f"failed (rc {rc})"
+                js.pop("last_stop", None)
             if sentinel is not None:
                 js["sentinel_checks"] = sentinel.checks
                 grd.save()   # the sentinel's samples serve the next gate's pageout rate
@@ -661,6 +676,20 @@ def validate_jobs(cfg, repo=None) -> list:
     return errors
 
 
+def app_config_problems(repo=None) -> list:
+    """Problems of this copy's app_config.json (fleet/app_config.py): an invalid one must not go live, because the
+    job would then publish nothing and the apps would keep reading the previous file. Imported here, not at the top:
+    whatever happens to that module, a tick still runs."""
+    try:
+        import app_config
+        doc, problems = app_config.load(os.path.join(repo or REPO, "app_config.json"))
+        if not problems:
+            _, problems = app_config.build(doc)
+        return [f"app_config.json: {p}" for p in problems]
+    except Exception as e:  # noqa: BLE001
+        return [f"app_config.json: not checked ({e!r})"]
+
+
 def controllo() -> int:
     errors, warnings = [], []
     deployed = deployed_info()
@@ -682,6 +711,7 @@ def controllo() -> int:
                     errors.append(f"{sub}/{name}: {e}")
     if sys.version_info < (3, 9):
         errors.append(f"python {sys.version.split()[0]} < 3.9")
+    errors += app_config_problems()
     sample = guard.Probe(STATE).sample()
     for k in ("disk_free_gb", "mem_free_pct", "pageouts", "swap_used_mb", "load1"):
         if sample.get(k) is None:

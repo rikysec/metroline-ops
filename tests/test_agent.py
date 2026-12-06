@@ -1,5 +1,6 @@
-"""agent/ops_agent.py on a throw-away copy of the repository: the public/private status split, DEPLOYED as the source
-of repo_sha, the guard around heavy jobs (gate, sentinel, retry), the one-shot command inbox, the background wrapper,
+"""agent/ops_agent.py on a throw-away copy of the repository: the public/private status split (job states ok, ko and
+paused; the app config entry), DEPLOYED as the source of repo_sha, the guard around heavy jobs (gate, sentinel, retry),
+the one-shot command inbox, the background wrapper, the check of a copy before it goes live (jobs.json, app_config.json),
 the paths of every script and the shipped jobs.json."""
 import importlib
 import json
@@ -77,6 +78,9 @@ def agent(tmp_path, monkeypatch):
     for name in ("ops_agent.py", "guard.py", "health.py"):
         shutil.copy(os.path.join(ROOT, "agent", name), repo / "agent" / name)
     shutil.copy(os.path.join(ROOT, "fleet", "mtl_paths.py"), repo / "fleet" / "mtl_paths.py")
+    for name in ("app_config.py", "publish_app_config.py"):
+        shutil.copy(os.path.join(ROOT, "fleet", name), repo / "fleet" / name)
+    shutil.copy(os.path.join(ROOT, "app_config.json"), repo / "app_config.json")
     for rel, text in SCRIPTS.items():
         (repo / rel).write_text(text)
     (repo / "DEPLOYED").write_text(f"commit={COMMIT}\nramo=main\nora=2026-11-24 10:00:00\nrelease=r1\n")
@@ -87,7 +91,7 @@ def agent(tmp_path, monkeypatch):
     monkeypatch.setenv("METROLINE_LAUNCH", "test")
     for k in ("METROLINE_OPS_STATE", "METROLINE_DATA_ROOT", "METROLINE_DATA"):
         monkeypatch.delenv(k, raising=False)
-    for mod in ("ops_agent", "guard", "mtl_paths"):
+    for mod in ("ops_agent", "guard", "mtl_paths", "app_config"):
         sys.modules.pop(mod, None)
     monkeypatch.syspath_prepend(str(repo / "agent"))
     ops = importlib.import_module("ops_agent")
@@ -106,7 +110,7 @@ def agent(tmp_path, monkeypatch):
     ops.home = home
     ops.repo = repo
     yield ops
-    for mod in ("ops_agent", "guard", "mtl_paths"):
+    for mod in ("ops_agent", "guard", "mtl_paths", "app_config"):
         sys.modules.pop(mod, None)
 
 
@@ -251,6 +255,22 @@ def test_sentinel_stops_a_heavy_job_on_swap_growth_and_schedules_a_retry(agent):
     assert 3500 < js["retry_after_epoch"] - time.time() <= 3600
     log = (agent.home / "state" / "job_heavy.log").read_text()
     assert "[stopped by the guard: swap grew 300 MB" in log
+    # stopped by design, to protect the other service: `paused` in the public status, not `ko` (no alert)
+    assert js["last_stop"] == "guard"
+    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"heavy": "paused"}
+    # it stays paused while it waits for its retry, and while the gate keeps it waiting
+    agent.main([])
+    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"heavy": "paused"}
+    # the next run decides again: a clean one is ok, a failing one is ko
+    FakeProbe.swap_after_start = None
+    state_path = agent.home / "state" / "state.json"
+    state = read(state_path)
+    state["jobs"]["heavy"]["retry_after_epoch"] = time.time() - 1
+    state_path.write_text(json.dumps(state))
+    agent.configure([job("heavy", "fleet/fail_job.py", heavy=True, guard_retry_minutes=60)], overrides)
+    agent.main([])
+    js = read(agent.home / "state" / "private_status.json")["jobs"]["heavy"]
+    assert js["status"] == "failed (rc 3)" and "last_stop" not in js
     assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"heavy": "ko"}
 
 
@@ -314,11 +334,26 @@ def test_public_doc_is_a_whitelist():
     sys.path.insert(0, os.path.join(ROOT, "agent"))
     ops = importlib.import_module("ops_agent")
     doc = ops.public_doc("t", "h", {"a": {"last_rc": 0, "tail": "secret"}, "b": {"status": "idle"},
-                                    "Bad Id": {"last_rc": 0}, "c": {"last_rc": 2}},
+                                    "Bad Id": {"last_rc": 0}, "c": {"last_rc": 2},
+                                    "d": {"last_rc": -15, "last_stop": "guard"}, "e": {"last_rc": 0, "last_stop": "guard"},
+                                    "f": {"last_rc": -9, "last_stop": "other"}},
                          {"baked": 1, "total": 2, "x": "y"}, {"baked": "1", "total": 2},
-                         {"files": {"grid": 3, "terrain": True, "poi": 4, "extra": 5}, "disk_free_gb": 9})
-    assert doc == {"schema": 2, "tick": "t", "heartbeat": "h", "jobs": {"a": "ok", "c": "ko"},
+                         {"files": {"grid": 3, "terrain": True, "poi": 4, "extra": 5, "app_config": True}, "disk_free_gb": 9})
+    assert doc == {"schema": 2, "tick": "t", "heartbeat": "h",
+                   "jobs": {"a": "ok", "c": "ko", "d": "paused", "e": "ok", "f": "ko"},
                    "cities": {"poi_fleet": {"baked": 1, "total": 2}, "served": {"grid": 3, "poi": 4}}}
+    # the app config entry: schema, date and hash of a file that is in place, nothing else of the job's summary
+    summary = {"checked": "2026-12-07T00:00:00Z", "action": "unchanged", "bytes": 594, "schema": 1, "updated": "2026-12-07",
+               "sha12": "0123456789ab", "min_build": {"ios": 0}, "flags_off": ["store"], "message": ["en"]}
+    for action in ("unchanged", "published", "replaced"):
+        doc = ops.public_doc("t", "h", {}, None, None, None, None, None, dict(summary, action=action))
+        assert doc["app_config"] == {"schema": 1, "updated": "2026-12-07", "sha12": "0123456789ab"}
+    stamped = ops.public_doc("t", "h", {}, None, None, None, None, None, dict(summary, updated="2026-12-07T10:00:00Z"))
+    assert stamped["app_config"]["updated"] == "2026-12-07T10:00:00Z"
+    for bad in (dict(summary, action="error"), dict(summary, sha12="0123456789AB"), dict(summary, sha12="0123"),
+                dict(summary, sha12=None), dict(summary, schema="1"), dict(summary, schema=True),
+                dict(summary, updated="today"), dict(summary, updated=20261207), {"action": "published"}, "junk", None):
+        assert "app_config" not in ops.public_doc("t", "h", {}, None, None, None, None, None, bad)
     # the layer sources fleet: counts only, whatever else its summary carries
     layers = {"keptBytes": 5, "transientBytesNow": 7, "cities": {"x": {}}, "waiting": {"r": ["x/osm"]},
               "fleet": {"counts": {"covered": 12, "pending": 980, "deferred": 3}, "total": 995, "keptBytes": 9,
@@ -371,13 +406,66 @@ def test_controllo_checks_this_copy(agent, capsys):
     assert agent.main(["--boh"]) == 2
 
 
+def test_controllo_refuses_a_copy_with_an_invalid_app_config(agent, capsys, monkeypatch):
+    """The deploy runs --controllo on the new release before it goes live: an app config that the job could not
+    publish (a misspelt key, a forced update with no store link, a file that is not there) stops the deploy."""
+    agent.configure([job("ok_job", "fleet/ok_job.py")])
+    source = agent.repo / "app_config.json"
+    good = json.loads(source.read_text())
+    for change, needle in ((lambda d: d["platforms"]["ios"].update(min_buid=3), "unknown key 'min_buid'"),
+                           (lambda d: d["platforms"]["ios"].update(min_build=3), "store_url: needed when min_build is above 0"),
+                           (lambda d: d["flags"].update(pro_engine=False), "unknown switch 'pro_engine'"),
+                           (lambda d: d.update(schema=2), "schema: must be 1")):
+        doc = json.loads(json.dumps(good))
+        change(doc)
+        source.write_text(json.dumps(doc))
+        assert agent.main(["--controllo"]) == 1
+        errors = json.loads(capsys.readouterr().out)["errors"]
+        assert len(errors) == 1 and errors[0].startswith("app_config.json: ") and needle in errors[0], errors
+    source.write_text("{not json")
+    assert agent.main(["--controllo"]) == 1 and "not valid UTF-8 JSON" in capsys.readouterr().out
+    os.remove(source)
+    assert agent.main(["--controllo"]) == 1 and "app_config.json: not readable" in capsys.readouterr().out
+    monkeypatch.setitem(sys.modules, "app_config", None)                     # the module cannot be imported
+    assert agent.main(["--controllo"]) == 1 and "app_config.json: not checked" in capsys.readouterr().out
+    # a tick does not depend on any of this: the agent still runs its jobs and publishes its status
+    assert agent.main([]) == 0
+    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"ok_job": "ok"}
+
+
+def test_the_app_config_job_publishes_the_file_and_the_status_says_which(agent):
+    """The shipped job on a throw-away host: the file appears in the served folder at the first tick and the public
+    status carries its schema, date and hash; an invalid source leaves the served file alone and the entry goes."""
+    import hashlib
+    agent.configure([job("app_config", "fleet/publish_app_config.py", every_minutes=1)])
+    assert agent.main([]) == 0
+    served = agent.home / "data" / "demand" / "app_config.json"
+    body = served.read_bytes()
+    pub = read(agent.home / "data" / "demand" / "_ops" / "status.json")
+    assert set(pub) == {"schema", "tick", "heartbeat", "cities", "jobs", "app_config"}
+    assert pub["jobs"] == {"app_config": "ok"}
+    assert pub["app_config"] == {"schema": 1, "updated": json.loads(body)["updated"],
+                                 "sha12": hashlib.sha256(body).hexdigest()[:12]}
+    priv = read(agent.home / "state" / "private_status.json")
+    assert priv["app_config"]["action"] == "published" and priv["app_config"]["flags_off"] == []
+    # a source that got past the deploy checks all the same: ko, the served file stays, the status no longer vouches
+    state_path = agent.home / "state" / "state.json"
+    state = read(state_path)
+    state["jobs"]["app_config"]["last_run_epoch"] = 0
+    state_path.write_text(json.dumps(state))
+    (agent.repo / "app_config.json").write_text('{"schema": 1}')
+    assert agent.main([]) == 0
+    pub = read(agent.home / "data" / "demand" / "_ops" / "status.json")
+    assert pub["jobs"] == {"app_config": "ko"} and "app_config" not in pub and served.read_bytes() == body
+
+
 def test_shipped_jobs_json():
     sys.path.insert(0, os.path.join(ROOT, "agent"))
     ops = importlib.import_module("ops_agent")
     cfg = read(os.path.join(ROOT, "jobs.json"))
     assert ops.validate_jobs(cfg, repo=ROOT) == []
     jobs = {j["id"]: j for j in cfg["jobs"]}
-    assert [j["id"] for j in cfg["jobs"]] == ["health", "pinned_terrain", "heritage_fleet", "poi_fleet", "grid_fleet", "layer_sources"]
+    assert [j["id"] for j in cfg["jobs"]] == ["app_config", "health", "pinned_terrain", "heritage_fleet", "poi_fleet", "grid_fleet", "layer_sources"]
     assert jobs["health"]["every_minutes"] == 10 and not jobs["health"].get("heavy")
     assert jobs["pinned_terrain"]["every_minutes"] == 1440 and not jobs["pinned_terrain"].get("heavy")
     poi, grid = jobs["poi_fleet"], jobs["grid_fleet"]

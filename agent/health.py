@@ -2,7 +2,8 @@
 """health.py — cheap local checks of the data host, run by the agent every 10 minutes (job `health`).
 
 Checks Caddy on 127.0.0.1:8095 the way the CDN sees it: a served file answers 200 with the one-day Cache-Control,
-a missing file 404 with no-store, the status file no-store; then counts the served files. Writes <state>/health.json
+a missing file 404 with no-store, the status file no-store, the app config file (job `app_config`, which runs before
+this one) 200 as cacheable JSON with nosniff; then counts the served files. Writes <state>/health.json
 (PRIVATE: it also holds the free disk; the public status only takes the file counts from it) and prints it.
 Exit 1 when Caddy does not answer or answers with the wrong cache headers. Paths: fleet/mtl_paths.py.
 
@@ -70,6 +71,20 @@ def check_headers():
     st, h = fetch("/demand/_ops/status.json")
     if st is not None and not isinstance(h, str) and "no-store" not in (h.get("Cache-Control") or ""):
         problems.append(f"_ops/status.json without no-store (Cache-Control: {h.get('Cache-Control')})")
+    # The file the apps read at launch (docs/APP_CONFIG.md). Its max-age is not pinned here: clients ask for a
+    # 5-minute bucket in the query string, so the freshness does not depend on this header.
+    st, h = fetch("/demand/app_config.json")
+    if st != 200:
+        problems.append(f"app_config.json answered {st} instead of 200 (the job app_config publishes it)")
+    else:
+        if "max-age=" not in (h.get("Cache-Control") or ""):
+            problems.append(f"app_config.json 200 without max-age (Cache-Control: {h.get('Cache-Control')})")
+        if "json" not in (h.get("Content-Type") or "").lower():
+            problems.append(f"app_config.json is not served as JSON (Content-Type: {h.get('Content-Type')})")
+        if (h.get("X-Content-Type-Options") or "").lower() != "nosniff":
+            problems.append("app_config.json without X-Content-Type-Options: nosniff")
+        if h.get("Set-Cookie"):
+            problems.append("app_config.json sets a cookie")
     return problems
 
 
@@ -84,7 +99,8 @@ def main():
                         "terrain": sum(n.startswith("terrain_") and n.endswith(".json.gz") for n in names),
                         "poi": sum(n.startswith("poi_") and n.endswith(".json.gz") for n in names),
                         "heritage": sum(n.startswith("heritage_") and n.endswith(".json.gz") for n in names),
-                        "catalogue": "poi_cities.json" in names, "heritage_catalogue": "heritage_cities.json" in names, "cities_json": "cities.json" in names}
+                        "catalogue": "poi_cities.json" in names, "heritage_catalogue": "heritage_cities.json" in names, "cities_json": "cities.json" in names,
+                        "app_config": "app_config.json" in names}
         out["served_mb"] = round(sum(os.path.getsize(os.path.join(DATA, n)) for n in names
                                      if os.path.isfile(os.path.join(DATA, n))) / 1e6, 1)
     except Exception as e:  # noqa: BLE001
