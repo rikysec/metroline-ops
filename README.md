@@ -13,7 +13,9 @@ Only scripts, city lists and job tables live here — no secrets, no server name
 10 minutes and executed whatever it found: push access was code execution on the server. That launcher is retired
 (`agent/launcher.py` and `agent/app.metroline.ops.plist` are deleted). Now:
 
-1. The dev side commits here as usual. A push runs nothing.
+1. The dev side commits here as usual. A push runs nothing on the server. (The only GitHub Actions workflow of
+   this repository, [the external probe](#the-external-probe), runs on GitHub's side and only reads two public
+   addresses.)
 2. It deploys a commit with `deploy-dati.sh` (part of the server kit in the app repository): tests first, then a
    `git archive` of that commit unpacked over ssh into a new, read-only release on the server
    (`~/mtld/releases/<date>-<time>-<sha7>`), a Python 3.11 environment built for the hash of
@@ -170,6 +172,67 @@ in code are `fleet/app_config.py`.
 
 Players get the change at their next launch, at most 5 minutes after the file is published. An app that is open
 keeps what it read until then. To undo: `git revert` the commit, push, deploy, verify.
+
+## The external probe
+
+The data host is one home server: when it goes down, nothing on it can tell anyone. So
+`.github/workflows/probe.yml` runs `probe/check.py` on a GitHub-hosted runner every 15 minutes (and on demand:
+Actions › probe › Run workflow, or `gh workflow run probe.yml`). It reads two public addresses, each with a fresh
+query string so that the answer comes from the server and not from the CDN's cache, and **fails** when, at every
+one of 5 looks a minute apart:
+
+* the status page (`/demand/_ops/status.json`) does not answer `200` with JSON: unreachable, a CDN error such as
+  `530`, a challenge page;
+* its `heartbeat` is older than 30 minutes (the agent refreshes it every 5: the server or the agent is down);
+* a job is `ko`, or `app_config` and `health`, which run at every tick, are not listed. `paused` (stopped by the
+  guard to protect the other service) is by design and never fails a run;
+* the app config file (`/demand/app_config.json`) is missing, larger than the apps accept, not valid under
+  `fleet/app_config.py`, or not the file whose hash the status page publishes.
+
+A single hiccup never alerts: the first clean look ends the run green.
+
+No secret and no third-party service are involved. The workflow has no permissions (`permissions: {}`), uses no
+action (it fetches this public repository with plain `git`), and the script reads nothing but those two addresses.
+
+**What the alert looks like.** It is GitHub's own e-mail for a failed workflow run: subject
+`[<owner>/metroline-ops] Run failed: probe - main (<commit>)`, the job `data.metroline.app` marked as failed and a
+link to the run. GitHub sends it to the account that last pushed a change to the workflow's schedule, as set in
+that account's notification settings (Settings › Notifications › System › Actions: e-mail on, "Only notify for
+failed workflows"). The run page opens with a summary of what was found, for example
+`the status page answered 530 (the CDN cannot reach the server)` or `the heartbeat is 47 minutes old (limit 30)`.
+While the host stays down every run fails: one e-mail every 15 minutes until it is back, or silenced. Nothing is
+sent when it recovers: the runs simply turn green again (Actions › probe).
+
+**What to do.** Open the run and read the summary; then, from the dev side, `deploy-dati.sh --controllo` (read-only)
+says whether the server answers at all and shows the private status. "Unreachable" or a `5xx`: the machine is off,
+asleep or offline, or the tunnel or the file server is down. A stale heartbeat with the page still answering: the
+agent is not running. A job `ko`: its last output is in the private status. The app config file: `python3
+fleet/publish_app_config.py --check`, then the private status. A `403` or "not a JSON object" while the site opens
+in a browser: the CDN is challenging automated clients, which is what the apps would get as well.
+
+**Test the alert.** `gh workflow run probe.yml -f test_alert=true` (or tick "test_alert" in Run workflow): the run
+looks once and then fails on purpose. The e-mail should arrive within a few minutes; if it does not, check the
+notification settings above.
+
+**Silence it during planned maintenance.**
+
+* Preferred: add a window to `probe/maintenance.json`, for example
+  `{"from": "2027-01-20T07:00:00Z", "until": "2027-01-20T11:00:00Z", "note": "system update"}` inside `windows`,
+  commit and push (no deploy: the next run reads it). Times are UTC and a window lasts at most 7 days. During a
+  window the probe keeps looking and prints what it finds as a warning, but the run stays green. The window ends on
+  its own, so the alert cannot stay off by oversight. `python3 -m pytest -q tests/test_probe.py` checks the file.
+* Quick, also from a phone: Actions › probe › ⋯ › Disable workflow (`gh workflow disable probe.yml`). Nothing
+  reminds anyone to switch it back on (`gh workflow enable probe.yml`).
+
+**Limits.**
+
+* GitHub runs schedules on a best-effort basis: a run may start minutes late or be skipped when GitHub is busy.
+  Expect to hear of an outage within 15 to 30 minutes, not within seconds.
+* GitHub turns off the scheduled workflows of a public repository after 60 days without a commit. The probe
+  watches this itself: from the 50th quiet day one run a day (08:07 UTC) fails with "this repository has had no
+  commit for N days". `git commit --allow-empty -m "Keep the probe scheduled" && git push` resets the clock. If
+  the schedule was turned off anyway: Actions › probe › Enable workflow.
+* It watches the data host only, and says that something is wrong, not why.
 
 ## The POI fleet
 
@@ -449,6 +512,14 @@ message), everything the validator refuses, the canonical served form, the clien
 `docs/app_config_vectors.json` (fail-open on any bytes, minimum build, switches and overrides, message languages,
 cached copy, the address), the job as a subprocess (publishes once, replaces on change, publishes nothing from an
 invalid source), its place in `jobs.json`, and that `docs/APP_CONFIG.md` names every key and switch the code knows.
+
+`tests/test_probe.py`: the external probe with a scripted host: a healthy host, one hiccup (no alert), a host that
+stays down (five looks, then the failure), every condition that fails a run and the ones that do not (`paused`, a
+heavy job not listed yet), the 30-minute heartbeat limit, maintenance windows (open, over, not yet, longer than 7
+days, malformed: only an open valid one silences), the reminder about a quiet repository, the test alert, the run
+summary, the HTTP client against a local server (fresh query string, browser User-Agent, no redirect followed, a
+bounded read) and that the probe reads public addresses only. `tests/test_probe_workflow.py`: the workflow file
+(schedule, no permissions, no secret, no third-party action).
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use

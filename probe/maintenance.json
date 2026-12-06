@@ -1,0 +1,4 @@
+{
+  "_doc": "Planned maintenance of the data host: while a window is open the external probe (probe/check.py) prints its findings as a warning and does not fail, so no alert e-mail is sent. Times are UTC, a window lasts at most 7 days and ends on its own. Example: {\"from\": \"2027-01-20T07:00:00Z\", \"until\": \"2027-01-20T11:00:00Z\", \"note\": \"system update\"}. Commit and push: the next run reads it (no deploy). This repository is public: no names, no addresses in the note.",
+  "windows": []
+}
