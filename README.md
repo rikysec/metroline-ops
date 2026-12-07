@@ -58,7 +58,7 @@ Caddy, the tunnel or launchd, or reads a secret.
 | Job | Every | Heavy | What |
 |---|---|---|---|
 | `app_config` | every tick | no | validates the repository's `app_config.json` and publishes its canonical form as `app_config.json` when the served file is missing or different; first in the list, so a deploy changes the file before anything else runs ([below](#the-app-config-file)) |
-| `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`, 200 as cacheable JSON with `nosniff` on `app_config.json`; file counts |
+| `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`, 200 as JSON with `nosniff` and its own `public, max-age=300, stale-if-error=86400` on `app_config.json`; file counts |
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
 | `heritage_fleet` | 1 day | no | `--budget-minutes 20 --max-cities 12 --max-queries 20 --refresh-days 180`: the heritage layer of the 1000 cities for the Pro cost engine (below): the shipped seed published without network when a file is missing, then a slow Wikidata refresh (≤ 20 SPARQL requests a run) |
 | `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use |
@@ -99,9 +99,10 @@ tiles: up to ≈ 1.7 GB): at the start of a tick with less than 38 GB free the a
   `heartbeat` (refreshed every 5 minutes even during a long job: older than 30 minutes means the server or the
   agent is down), `cities` (baked/total per fleet, served file counts, and for the layer sources
   `{"covered", "pending", "deferred", "total"}`), `jobs` (the last run of each job: `ok`, `ko`, or `paused` when
-  the guard's sentinel stopped it, which is by design and ends at the job's next run) and `app_config` (`schema`,
-  `updated` and `sha12`, the first 12 hex digits of the SHA-256 of the app config file being served; absent while
-  its job has not left a valid file in place). Nothing about the
+  the guard's sentinel stopped it, which is by design and ends at the job's next run), `jobs_since` (only for the
+  jobs that are not `ok`: the time of the run that put them in that state) and `app_config` (`schema`, `updated`,
+  `sha12`, the first 12 hex digits of the SHA-256 of the app config file being served, and `since`, when those
+  bytes were published; absent while its job has not left a valid file in place). Nothing about the
   machine: no host name, OS version, architecture, disk, memory or swap; no byte counts.
   `curl -s "https://data.metroline.app/demand/_ops/status.json?t=$(date +%s)" | python3 -m json.tool`
 * **Private**, `~/mtld/state/private_status.json` on the server, read over ssh (`deploy-dati.sh --controllo`):
@@ -134,12 +135,32 @@ in code are `fleet/app_config.py`.
   validation (unknown or misspelt keys, duplicate keys, wrong types, a forced update without a store link are all
   refused) in the tests, in the deploy check (`ops_agent.py --controllo`, before the release goes live) and in the
   job itself, which then publishes nothing and leaves the served file as it was.
-* **Freshness:** the apps ask for `app_config.json?t=<unix time // 300>`. Every 5 minutes is a new address for the
-  CDN, so a change reaches the players within 5 minutes whatever the CDN caches, and a "not found" cached before
-  the first publication cannot hide the file. Nothing has to be purged at the CDN. The address without `?t=` may be
-  up to a day old: by hand always add `?t=$(date +%s)`.
-* **Status:** the public status carries `jobs.app_config` and `app_config: {schema, updated, sha12}`; the external
-  probe compares that hash with the file the CDN serves.
+* **A build nobody can install:** the one mistake here that would lock players out is a valid file with a wrong
+  number (`min_build` 1200 typed for 12: every player behind an update screen for a build that does not exist). So
+  the source also says which builds are really released: `_released`, per platform, never served. A `min_build`
+  above it is refused like any invalid file. **After every release goes live, raise `_released` for that platform**
+  (commit; no deploy is needed for that alone, the served file does not change).
+* **Freshness:** the file server sends this file with `Cache-Control: public, max-age=300, stale-if-error=86400`
+  (the other files get one day), so a CDN that follows the server's headers never gives out a copy older than 5
+  minutes: a change reaches the players within 5 minutes of its publication. The apps also ask for
+  `app_config.json?t=<unix time // 300>`, a new address for the CDN every 5 minutes: that leaves old copies and a
+  cached "not found" behind and spares the home server, but it is not the guarantee, because a bucket can be asked
+  before it begins (a device whose clock runs ahead, or anyone on purpose) and the entry then lives as long as the
+  CDN keeps it. **The guarantee needs the CDN's cache rule for `/demand/` to follow the server's headers** (Edge
+  TTL "use cache-control header if present", not a fixed time). On 7 December 2026 the rule in place was still a
+  fixed one: until it is changed, a change can reach some players as late as that fixed time. How to tell, from
+  anywhere:
+  ```
+  u="https://data.metroline.app/demand/app_config.json?t=1"      # an address nobody else asks for
+  curl -s -o /dev/null -A "Mozilla/5.0" "$u"; sleep 660          # 11 minutes
+  curl -sI -A "Mozilla/5.0" "$u" | grep -i -e '^age' -e '^cf-cache-status'
+  ```
+  A CDN that follows the header answers `EXPIRED`, `REVALIDATED` or `MISS`, never `HIT` with an `age` above 300.
+  The external probe looks at the same thing at every run (below) and, once `CDN_MUST_HONOUR_MAX_AGE` in
+  `probe/check.py` is switched to `True`, fails when the CDN keeps a copy too long. By hand always add
+  `?t=$(date +%s)`: that address was never asked before, so the answer comes from the server.
+* **Status:** the public status carries `jobs.app_config` and `app_config: {schema, updated, sha12, since}`; the
+  external probe compares that hash with the file the CDN serves, past the cache and at the address the apps ask for.
 
 ### How to force an update / flip a switch
 
@@ -147,14 +168,22 @@ in code are `fleet/app_config.py`.
    * Force an update on one platform: under `platforms`, set that platform's `min_build` to the first build that is
      fine (every lower build must update), `min_version` to its version name and `store_url` to its store page
      (`https://apps.apple.com/…` for `ios`, `https://play.google.com/store/apps/details?id=…` for `android`,
-     `https://metroline.app/…` for `web`).
+     `https://metroline.app/…` for `web`). **Before you type the number, read it where the builds are**: App Store
+     Connect (the build number of the version that is "Ready for Distribution"), Play Console (the version code in
+     production), the build number of the deployed site. A `min_build` that no released build reaches locks every
+     player of that platform out until the file is corrected. `_released` at the top of the file must say the same:
+     the newest build players can install today. A `min_build` above it is refused; if the fixed build went live a
+     minute ago, raise `_released` for that platform in the same commit.
    * Flip a switch for everybody: under `flags`, set it to `false` (`pro_engines`: the apps fall back to the base
      plan's engines; `ridership_model`, `cost_engine`: one Pro engine only; `rewarded_ads`; `store`). For one
      platform only: the same key under that platform's own `flags`.
    * Optional `message` for the players: `{"en": "…", "it": "…"}` (`en` is required), or `null`.
    * Set `updated` to today's date. Leave `schema` alone.
 2. **Check it:** `python3 fleet/publish_app_config.py --check` prints the file that would be served, or what is
-   wrong; `python3 -m pytest -q tests/test_app_config.py` runs the same checks the deploy runs.
+   wrong, and then says in plain words what it does to the players, for example
+   `ios: builds below 12 are BLOCKED until they update, shown to the player as "1.2" (newest released build: 14; …)`
+   and `web: switched OFF: store`. Read those lines: they are the change you are about to make.
+   `python3 -m pytest -q tests/test_app_config.py` runs the same checks the deploy runs.
 3. **Commit and push:** `git add app_config.json && git commit -m "app config: <what and why>" && git push`.
 4. **Deploy:** `server/server-mac/deploy-dati.sh` from the app repository. The job publishes the file in the first
    tick of the new release, normally within the minute the deploy waits for. If a long job is running the deploy
@@ -170,26 +199,46 @@ in code are `fleet/app_config.py`.
    (`-A`: the CDN refuses the default User-Agent of some HTTP libraries.) If the first still shows the old file,
    the job has not run yet: look again after the next tick (at most 10 minutes), or see `deploy-dati.sh --controllo`.
 
-Players get the change at their next launch, at most 5 minutes after the file is published. An app that is open
-keeps what it read until then. To undo: `git revert` the commit, push, deploy, verify.
+Players get the change at their next launch or return to the foreground, at most 5 minutes after the file is
+published (as long as the CDN follows the server's headers: "Freshness" above). An app that is open keeps what it
+read until then. To undo: `git revert` the commit, push, deploy, verify. A phone that stays offline keeps the last
+file it read for up to 7 days, a forced update included: one more reason to read the number twice.
 
 ## The external probe
 
 The data host is one home server: when it goes down, nothing on it can tell anyone. So
 `.github/workflows/probe.yml` runs `probe/check.py` on a GitHub-hosted runner every 15 minutes (and on demand:
-Actions › probe › Run workflow, or `gh workflow run probe.yml`). It reads two public addresses, each with a fresh
-query string so that the answer comes from the server and not from the CDN's cache, and **fails** when, at every
-one of 5 looks a minute apart:
+Actions › probe › Run workflow, or `gh workflow run probe.yml`). It reads two public addresses and **fails** when,
+at every one of 5 looks a minute apart:
 
 * the status page (`/demand/_ops/status.json`) does not answer `200` with JSON: unreachable, a CDN error such as
   `530`, a challenge page;
 * its `heartbeat` is older than 30 minutes (the agent refreshes it every 5: the server or the agent is down);
-* a job is `ko`, or `app_config` and `health`, which run at every tick, are not listed. `paused` (stopped by the
-  guard to protect the other service) is by design and never fails a run;
+* `app_config` or `health`, the jobs that run at every tick, are `ko` or not listed;
 * the app config file (`/demand/app_config.json`) is missing, larger than the apps accept, not valid under
-  `fleet/app_config.py`, or not the file whose hash the status page publishes.
+  `fleet/app_config.py`, or not the file whose hash the status page publishes;
+* the address the apps themselves ask for (the same file with their 5-minute bucket, read as the CDN's cache gives
+  it) does not give a file an app can use, or still gives an older file more than 10 minutes after the new one was
+  published. Either way the apps would be running without the minimum build and the switches that were set.
 
-A single hiccup never alerts: the first clean look ends the run green.
+A single hiccup never alerts: the first clean look ends the run green. The status page and the file are asked with
+a fresh query string, so that the answer comes from the server and not from the CDN's cache.
+
+**Findings that alert only now and then.** Two findings do not touch the players and would otherwise repeat for
+hours: a job that runs once or twice a day stays `ko` until its next good run (12 hours for the POI fleet, a day
+for the daily jobs), and a heavy job that the guard has kept `paused` for more than 48 hours has not finished a run
+in two days. Neither is worth an e-mail every 15 minutes (one failed run of a daily job would be 96 of them). They
+fail the runs that start within **one hour** of the moment they began (`jobs_since` in the status), and then within
+one hour every further day they last: at most four e-mails each time. Every other run stays green, is titled "ok,
+with something to look at (no alert at this run)" and lists them in its summary. `paused` for less than 48 hours is
+by design (the guard stopped the job to protect the other service) and is only noted.
+
+**The CDN's time-to-live.** At every run the probe also asks for the app config file at one fixed address that
+nobody else asks for (`?t=0`): only the CDN's own time-to-live renews that copy, so its `Age` shows how long the CDN
+keeps this file. More than 10 minutes means the CDN's cache rule ignores the 5 minutes the server asks for ("The
+app config file", Freshness). Today that is a warning in the run summary; set `CDN_MUST_HONOUR_MAX_AGE = True` in
+`probe/check.py` once the CDN rule follows the server's headers, and from then on it fails the run. The CDN caches
+per location and the runners move around, so this looks at one location at a time: over a day it sees several.
 
 No secret and no third-party service are involved. The workflow has no permissions (`permissions: {}`), uses no
 action (it fetches this public repository with plain `git`), and the script reads nothing but those two addresses.
@@ -207,39 +256,47 @@ sent when it recovers: the runs simply turn green again (Actions › probe).
 says whether the server answers at all and shows the private status. "Unreachable" or a `5xx`: the machine is off,
 asleep or offline, or the tunnel or the file server is down. A stale heartbeat with the page still answering: the
 agent is not running. A job `ko`: its last output is in the private status. The app config file: `python3
-fleet/publish_app_config.py --check`, then the private status. A `403` or "not a JSON object" while the site opens
+fleet/publish_app_config.py --check`, then the private status. The apps served an older file: the CDN is holding a
+copy; purge that address at the CDN and look at its cache rule. A `403` or "not a JSON object" while the site opens
 in a browser: the CDN is challenging automated clients, which is what the apps would get as well.
 
 **Test the alert.** `gh workflow run probe.yml -f test_alert=true` (or tick "test_alert" in Run workflow): the run
 looks once and then fails on purpose. The e-mail should arrive within a few minutes; if it does not, check the
 notification settings above.
 
-**Silence it during planned maintenance.**
+**Silence it during planned maintenance.** Add a window to `probe/maintenance.json`, for example
+`{"from": "2027-01-20T07:00:00Z", "until": "2027-01-20T11:00:00Z", "note": "system update"}` inside `windows`,
+commit and push (no deploy: the next run reads it; the file can be edited from a phone on github.com). Times are UTC
+and a window lasts at most 7 days. During a window the probe keeps looking and prints what it finds as a warning,
+but the run stays green. The window ends on its own, so the alert cannot stay off by oversight.
+`python3 -m pytest -q tests/test_probe.py` checks the file. Use a window also when the e-mails of a fault you
+already know about are in the way.
 
-* Preferred: add a window to `probe/maintenance.json`, for example
-  `{"from": "2027-01-20T07:00:00Z", "until": "2027-01-20T11:00:00Z", "note": "system update"}` inside `windows`,
-  commit and push (no deploy: the next run reads it). Times are UTC and a window lasts at most 7 days. During a
-  window the probe keeps looking and prints what it finds as a warning, but the run stays green. The window ends on
-  its own, so the alert cannot stay off by oversight. `python3 -m pytest -q tests/test_probe.py` checks the file.
-* Quick, also from a phone: Actions › probe › ⋯ › Disable workflow (`gh workflow disable probe.yml`). Nothing
-  reminds anyone to switch it back on (`gh workflow enable probe.yml`).
+**Do not disable the workflow to make it quiet** (Actions › probe › ⋯ › Disable workflow): nothing switches it back
+on and nothing says that it is off, so the watch would be gone for good without anyone noticing. If it was
+disabled: `gh workflow enable probe.yml`.
 
 **Limits.**
 
 * GitHub runs schedules on a best-effort basis: a run may start minutes late or be skipped when GitHub is busy.
-  Expect to hear of an outage within 15 to 30 minutes, not within seconds.
+  Expect to hear of an outage within 15 to 60 minutes, not within seconds.
 * GitHub may also not start a schedule at all, and says so nowhere: the workflow is listed as active, a run by hand
   works, and no scheduled run appears. This is what happened when this workflow was first pushed (7 December 2026:
-  no scheduled run in the first nine hours; switching the workflow off and on, and then a commit that changed the
-  `cron` line, did not bring one within the hour). The probe is only as good as GitHub's timer, so check that it
-  is alive: `gh run list --workflow probe.yml --event schedule --limit 3` (or Actions › probe, filter
-  `event:schedule`) must show a run less than an hour old. If it does not, write to GitHub Support (repository,
-  workflow path, `cron` line, the missed times) or start the workflow from another timer: `workflow_dispatch` is
-  there for that, and a run started on the repository owner's behalf alerts the owner in the same way.
+  no scheduled run in the first ten hours; switching the workflow off and on, and then a commit that changed the
+  `cron` line, did not bring one). **Until a scheduled run appears, this probe watches nothing on its own.** The
+  probe is only as good as GitHub's timer, so check that it is alive:
+  `gh run list --workflow probe.yml --event schedule --limit 3` (or Actions › probe, filter `event:schedule`) must
+  show a run less than an hour old. If it does not, write to GitHub Support (repository, workflow path, `cron`
+  line, the missed times) or start the workflow from another timer: `workflow_dispatch` is there for that, and a
+  run started on the repository owner's behalf alerts the owner in the same way. A watch that does not depend on
+  GitHub at all is the CDN's own alert on the health of the tunnel to the home server.
 * GitHub turns off the scheduled workflows of a public repository after 60 days without a commit. The probe
-  watches this itself: from the 50th quiet day one run a day (the first after 08:00 UTC) fails with "this
-  repository has had no commit for N days". `git commit --allow-empty -m "Keep the probe scheduled" && git push`
-  resets the clock. If the schedule was turned off anyway: Actions › probe › Enable workflow.
+  watches this itself: from the 50th quiet day the runs that start between 08:00 and 09:00 UTC (at most four a
+  day) fail with "this repository has had no commit for N days".
+  `git commit --allow-empty -m "Keep the probe scheduled" && git push` resets the clock. If the schedule was turned
+  off anyway: Actions › probe › Enable workflow.
+* A heavy job that the guard never lets start keeps the state of its last run: `ok` if that run was good, however
+  long ago. The probe does not see that; the fleet counts in the status page (`cities`) do.
 * It watches the data host only, and says that something is wrong, not why.
 
 ## The POI fleet
@@ -471,7 +528,8 @@ demand/_ops/status.json                public status: tick, heartbeat, counts, o
 ```
 
 Caddy serves only `.json` and `.json.gz` names under `/demand/` (plus `_ops/status.json`), with fixed content types,
-`nosniff`, a sandboxing CSP, a one-day `Cache-Control` on 200 and 304 answers only and `no-store` on everything else.
+`nosniff`, a sandboxing CSP, a one-day `Cache-Control` on 200 and 304 answers only (five minutes for
+`app_config.json`) and `no-store` on everything else.
 
 ## A seeded folder (moving the data host)
 
@@ -504,30 +562,39 @@ guard.
 `health.json`; the agent writes only `_ops/status.json`. A seeded folder needs nothing else.
 
 `health.py` checks the cache headers of the server kit's Caddyfile: a host still running the October 2026
-Caddyfile (`public, max-age=86400` on every answer, 404s included, no `nosniff`) reports `health` as `ko`.
+Caddyfile (`public, max-age=86400` on every answer, 404s included, no `nosniff`) reports `health` as `ko`, and so
+does one whose Caddyfile sends `app_config.json` with the one-day header of the other files (the kit's Caddyfile
+before 7 December 2026: `deploy-dati.sh --caddyfile` installs the current one).
 
 ## Tests
 
 `python3 -m pytest tests` (pytest, standard library otherwise): the guard (parsers of the macOS tools, gate, pageout
 rate on both sides of the threshold, night window, pageout history, sentinel), the agent on a throw-away copy
-(public/private split, `DEPLOYED`, heavy jobs stopped by the sentinel and shown as `paused`, command inbox, the
-app config entry of the public status, a copy with an invalid `app_config.json` refused by `--controllo`), the
-shipped `jobs.json`, the paths of every script and the pinned lock; a seeded folder (adoption, bake-version rule,
-catalogue guard, POI stamps) and `health.py` against both Caddyfiles and a host without the app config file.
+(public/private split, `DEPLOYED`, heavy jobs stopped by the sentinel and shown as `paused`, since when a job is
+not ok, command inbox, the app config entry of the public status, a copy with an invalid `app_config.json` or a
+minimum build above the released one refused by `--controllo`), the shipped `jobs.json`, the paths of every script
+and the pinned lock; a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps) and `health.py`
+against both Caddyfiles, a host without the app config file and one that serves it with the one-day header.
 
 `tests/test_app_config.py`: the shipped `app_config.json` (valid, no minimum, every switch at its default, no
-message), everything the validator refuses, the canonical served form, the client rules against
-`docs/app_config_vectors.json` (fail-open on any bytes, minimum build, switches and overrides, message languages,
-cached copy, the address), the job as a subprocess (publishes once, replaces on change, publishes nothing from an
-invalid source), its place in `jobs.json`, and that `docs/APP_CONFIG.md` names every key and switch the code knows.
+message), everything the validator refuses, a minimum build above the newest released one (`_released`) and a
+source that does not say what is released, the plain-words effects, the canonical served form, the client rules
+against `docs/app_config_vectors.json` (fail-open on any bytes, minimum build, switches and overrides, message
+languages, cached copy, the address), the job as a subprocess (publishes once and keeps the time of publication,
+replaces on change, publishes nothing from an invalid source), its place in `jobs.json`, and that
+`docs/APP_CONFIG.md` names every key and switch the code knows and promises freshness by the served header only.
 
 `tests/test_probe.py`: the external probe with a scripted host: a healthy host, one hiccup (no alert), a host that
 stays down (five looks, then the failure), every condition that fails a run and the ones that do not (`paused`, a
-heavy job not listed yet), the 30-minute heartbeat limit, maintenance windows (open, over, not yet, longer than 7
-days, malformed: only an open valid one silences), the reminder about a quiet repository, the test alert, the run
-summary, the HTTP client against a local server (fresh query string, browser User-Agent, no redirect followed, a
-bounded read) and that the probe reads public addresses only. `tests/test_probe_workflow.py`: the workflow file
-(schedule, no permissions, no secret, no third-party action).
+heavy job not listed yet), the findings that alert only in their first hour and then one hour a day (a daily job
+that is `ko`, a job paused for more than 48 hours; without a time in the status, the first hour of every six), the
+address the apps ask for (nothing usable, an older file after the 10 minutes it is allowed), the CDN's
+time-to-live from the age of a cached copy (a warning, a failure once switched on), the 30-minute heartbeat limit,
+maintenance windows (open, over, not yet, longer than 7 days, malformed: only an open valid one silences), the
+reminder about a quiet repository (every run of its hour), the test alert, the run summary, the HTTP client against
+a local server (fresh query string or the exact address, the `Age` header, browser User-Agent, no redirect
+followed, a bounded read) and that the probe reads public addresses only. `tests/test_probe_workflow.py`: the
+workflow file (schedule, no permissions, no secret, no third-party action).
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use

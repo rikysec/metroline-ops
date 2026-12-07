@@ -1,5 +1,10 @@
 {
-  "_doc": "Source of truth of https://data.metroline.app/demand/app_config.json, the file the apps read at launch (contract: docs/APP_CONFIG.md; how to change it: README, 'How to force an update / flip a switch'). platforms.<ios|android|web>: min_build (0 = no minimum; an app whose build is lower must update), min_version (the version name shown to the player), store_url (null, or the store page: required when min_build is above 0), flags (overrides of the switches for that platform only). flags: the emergency switches, true = normal, false = off (pro_engines false = the apps fall back to the base plan's engines). message: null, or {\"en\": \"...\", \"it\": \"...\"} with \"en\" always present. updated: the date of the last change. Keys starting with '_' are not served. Never change schema.",
+  "_doc": "Source of truth of https://data.metroline.app/demand/app_config.json, the file the apps read at launch (contract: docs/APP_CONFIG.md; how to change it: README, 'How to force an update / flip a switch'). platforms.<ios|android|web>: min_build (0 = no minimum; an app whose build is lower must update), min_version (the version name shown to the player), store_url (null, or the store page: required when min_build is above 0), flags (overrides of the switches for that platform only). flags: the emergency switches, true = normal, false = off (pro_engines false = the apps fall back to the base plan's engines). message: null, or {\"en\": \"...\", \"it\": \"...\"} with \"en\" always present. updated: the date of the last change. _released: the newest build of each platform that players can install TODAY (live in the App Store or on Google Play, deployed on the Web; 0 = no released build reads this file yet). Raise it after every release goes live; a min_build above it is refused, because it would tell every player to update to a build that does not exist. Keys starting with '_' are not served. Never change schema.",
+  "_released": {
+    "ios": 0,
+    "android": 0,
+    "web": 0
+  },
   "schema": 1,
   "updated": "2026-12-07",
   "platforms": {

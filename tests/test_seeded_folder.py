@@ -227,6 +227,8 @@ class _Caddy(BaseHTTPRequestHandler):
         served = ["/demand/cities.json"] + ([] if self.style == "no_app_config" else ["/demand/app_config.json"])
         if self.path in served:
             code, cache = 200, "public, max-age=86400, stale-if-error=604800"
+            if self.path == "/demand/app_config.json" and self.style in ("kit", "no_app_config"):
+                cache = "public, max-age=300, stale-if-error=86400"       # its own, short one (kit of 7 December 2026)
             sec["Content-Type"] = "application/json; charset=utf-8"
         else:
             code, cache = 404, "public, max-age=86400" if self.style == "october" else "no-store"
@@ -241,11 +243,13 @@ class _Caddy(BaseHTTPRequestHandler):
         pass
 
 
-@pytest.mark.parametrize("style", ["kit", "october", "no_app_config"])
+@pytest.mark.parametrize("style", ["kit", "october", "no_app_config", "day_long_app_config"])
 def test_health_against_the_kit_caddy_and_the_october_one(tmp_path, style):
-    """The kit's Caddyfile passes; the October 2026 one (public max-age on every answer, no nosniff) fails four
+    """The kit's Caddyfile passes; the October 2026 one (public max-age on every answer, no nosniff) fails five
     header checks: that is why the job is ko on a host still running it. A host that does not serve the app config
-    file (the job app_config publishes it before this one runs) fails one. A system proxy is never used for loopback."""
+    file (the job app_config publishes it before this one runs) fails one, and so does one that serves it with the
+    one-day header of the other files (the kit's Caddyfile before 7 December 2026): an emergency switch could then
+    reach some players a day late. A system proxy is never used for loopback."""
     handler = type("H", (_Caddy,), {"style": style})
     srv = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -265,9 +269,15 @@ def test_health_against_the_kit_caddy_and_the_october_one(tmp_path, style):
         elif style == "no_app_config":
             assert r.returncode == 1 and out["caddy_headers"] == [
                 "app_config.json answered 404 instead of 200 (the job app_config publishes it)"]
+        elif style == "day_long_app_config":
+            assert r.returncode == 1 and out["caddy_headers"] == [
+                "app_config.json 200 without 'public, max-age=300, stale-if-error=86400' (Cache-Control: public, "
+                "max-age=86400, stale-if-error=604800): the file server still has a Caddyfile from before the 5-minute "
+                "header"]
         else:
-            assert r.returncode == 1 and len(out["caddy_headers"]) == 4
+            assert r.returncode == 1 and len(out["caddy_headers"]) == 5
             joined = " ".join(out["caddy_headers"])
+            assert "app_config.json 200 without 'public, max-age=300, stale-if-error=86400'" in joined
             assert "cities.json without X-Content-Type-Options: nosniff" in joined and "404 without no-store" in joined
             assert "_ops/status.json without no-store" in joined
             assert "app_config.json without X-Content-Type-Options: nosniff" in joined

@@ -11,13 +11,17 @@ Three things live here. Standard library only (Python >= 3.9), no I/O besides lo
     parse(text)         JSON with duplicate keys refused -> (document or None, problems)
     validate(doc)       the problems of a document (empty list = fine)
     build(doc)          -> (the bytes to serve, problems): validate, canonical form, size, round trip
+    build_source(doc)   build() for the repository's own document: it must also say which builds are released
+                        (`_released`), and a minimum build above the newest released one is refused
     served_doc(doc)     the canonical document that is served: known keys only, every flag spelt out
+    effects(doc)        in plain words, what a valid document does to the players (who must update, what is off)
   Strict on purpose: in an emergency a misspelt key must stop the deploy, not be silently ignored. The same check
   runs in the tests, in the deploy check (agent/ops_agent.py --controllo), in the publisher and, from outside, in the
   probe (probe/check.py) on the served file.
 
   LENIENT, the reference of what a client does (FAIL-OPEN)
-    url(now)            the address a client asks for: a 5-minute bucket in the query string
+    url(now)            the address a client asks for: a 5-minute bucket in the query string (the freshness itself
+                        comes from SERVE_CACHE_CONTROL, the header the file is served with)
     choose(...)         which bytes a client uses at launch: the fresh download, else its cached copy (7 days)
     resolve(...)        what those bytes mean for one platform, build and language; anything missing, malformed or
                         unknown falls back to "no minimum, every switch at its default, no message"
@@ -44,7 +48,12 @@ STORE_URL_PREFIXES = {"ios": ("https://apps.apple.com/",),
                       "web": ("https://metroline.app/",)}
 PUBLIC_URL = "https://data.metroline.app/demand/app_config.json"
 SERVED_NAME = "app_config.json"
-BUCKET_S = 300                  # clients ask for ?t=<unix time // 300>: at most 5 minutes behind, whatever the CDN does
+BUCKET_S = 300                  # clients ask for ?t=<unix time // 300>: a new CDN cache entry every 5 minutes
+# What the file server sends with this file (the server kit's Caddyfile; agent/health.py checks it at every run).
+# The 5 minutes are what bounds how old a copy can be: a bucket can be asked early (a device whose clock runs ahead, or
+# anyone on purpose) or late (a clock that runs behind), and such an entry lives as long as the CDN keeps it.
+SERVE_MAX_AGE_S = 300
+SERVE_CACHE_CONTROL = f"public, max-age={SERVE_MAX_AGE_S}, stale-if-error=86400"
 CACHE_TTL_S = 7 * 86400         # a client honours its cached copy this long without a successful download
 MAX_BYTES = 16 * 1024           # a client refuses a larger body
 MAX_BUILD = 2_000_000_000       # fits a signed 32-bit integer (Android versionCode tops at 2 100 000 000)
@@ -53,6 +62,11 @@ MESSAGE_MAX_LANGUAGES = 40
 FALLBACK_LANGUAGE = "en"
 
 TOP_KEYS = ("schema", "updated", "platforms", "flags", "message")
+# Only in the repository's document, never served: the newest build of each platform that players can install today
+# (live in the store, deployed on the Web; 0 = no released build reads this file yet). The one mistake this file can
+# make that locks players out is a minimum build that does not exist (1200 typed for 12): with this key it has to be
+# typed twice.
+RELEASED_KEY = "_released"
 PLATFORM_KEYS = ("min_build", "min_version", "store_url", "flags", "message")
 _UPDATED = re.compile(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?")
 _LANG = re.compile(r"[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}")
@@ -177,7 +191,9 @@ def validate(doc) -> list:
         return ["must be a JSON object"]
     out = []
     for k, v in doc.items():
-        if isinstance(k, str) and k.startswith("_"):
+        if k == RELEASED_KEY:
+            out += _released_problems(v)
+        elif isinstance(k, str) and k.startswith("_"):
             if not isinstance(v, str):
                 out.append(f"{k}: a comment key must hold a text")
         elif k not in TOP_KEYS:
@@ -200,6 +216,29 @@ def validate(doc) -> list:
     if "flags" in doc:
         out += _flag_problems(doc["flags"], "flags")
     out += _message_problems(doc.get("message"), "message")
+    if RELEASED_KEY in doc and not _released_problems(doc[RELEASED_KEY]) and isinstance(platforms, dict):
+        for name in PLATFORMS:
+            p = platforms.get(name)
+            build = p.get("min_build") if isinstance(p, dict) else None
+            newest = doc[RELEASED_KEY][name]
+            if _is_int(build) and 0 <= build <= MAX_BUILD and build > newest:
+                out.append(f"platforms.{name}.min_build: {build} is above the newest released build "
+                           f"({RELEASED_KEY}.{name} = {newest}): every player on {name} would be told to update to a "
+                           f"build that does not exist. If build {build} really is in the store, raise "
+                           f"{RELEASED_KEY}.{name} as well")
+    return out
+
+
+def _released_problems(v) -> list:
+    where = RELEASED_KEY
+    if not isinstance(v, dict):
+        return [f"{where}: must be an object with the newest released build of {', '.join(PLATFORMS)}"]
+    out = [f"{where}: unknown platform {k!r}" for k in v if k not in PLATFORMS]
+    for name in PLATFORMS:
+        if name not in v:
+            out.append(f"{where}: {name} is missing")
+        elif not _is_int(v[name]) or not 0 <= v[name] <= MAX_BUILD:
+            out.append(f"{where}.{name}: must be a whole number from 0 (nothing released yet) to {MAX_BUILD}")
     return out
 
 
@@ -241,6 +280,46 @@ def build(doc):
     return (None, problems) if problems else (body, [])
 
 
+def build_source(doc):
+    """build() for the repository's own document (the job, its --check, the deploy check): it must also carry
+    RELEASED_KEY, so that a minimum build nobody can install is refused before it is published. The served file and
+    the test vectors never carry that key, which is why build() itself does not ask for it."""
+    if isinstance(doc, dict) and RELEASED_KEY not in doc:
+        example = "{" + ", ".join(f'"{name}": 0' for name in PLATFORMS) + "}"
+        return None, [f"{RELEASED_KEY} is missing: the newest build of each platform that players can install today, "
+                      f"for example {example} (a minimum build above it is refused)"]
+    return build(doc)
+
+
+def effects(doc) -> list:
+    """What a VALID document does to the players, one plain line each: read them before a deploy."""
+    out = []
+    released = doc.get(RELEASED_KEY) if isinstance(doc.get(RELEASED_KEY), dict) else {}
+    top = doc.get("flags") or {}
+    for name in PLATFORMS:
+        p = doc["platforms"][name]
+        newest = f"newest released build: {released[name]}" if name in released else "newest released build: not stated"
+        if p["min_build"] > 0:
+            version = f', shown to the player as "{p["min_version"]}"' if p["min_version"] else ""
+            out.append(f"{name}: builds below {p['min_build']} are BLOCKED until they update{version} ({newest}; "
+                       f"update link: {p['store_url']})")
+        else:
+            out.append(f"{name}: no minimum build, nobody is asked to update ({newest})")
+        own = p.get("flags") or {}
+        on = {k: own[k] if k in own else top.get(k, default) for k, default in FLAG_DEFAULTS.items()}
+        for k, master in FLAG_MASTERS.items():
+            on[k] = on[k] and on[master]
+        if not all(on.values()):
+            out.append(f"{name}: switched OFF: {', '.join(k for k in FLAG_DEFAULTS if not on[k])}")
+    if not any("switched OFF" in line for line in out):
+        out.append("switches: every one at its default (nothing is off)")
+    languages = sorted(doc["message"]) if doc.get("message") else []
+    own_messages = [name for name in PLATFORMS if doc["platforms"][name].get("message")]
+    out.append("message: " + (f"shown in {', '.join(languages)}" if languages else "none")
+               + (f" (own message on {', '.join(own_messages)})" if own_messages else ""))
+    return out
+
+
 def summary_of(doc) -> dict:
     """Facts of a VALID document for the job summary: minimum builds, the switches that are off, message languages."""
     off = sorted(k for k, default in FLAG_DEFAULTS.items() if (doc.get("flags") or {}).get(k, default) is False)
@@ -254,8 +333,9 @@ def summary_of(doc) -> dict:
 # ----------------------------------------------------------------------------------------------- client reference
 def url(now_s) -> str:
     """The address a client asks for at `now_s` (unix seconds). The bucket makes every 5 minutes a new CDN cache
-    entry: a change is seen within 5 minutes whatever the CDN's TTL is, and an address never asked before cannot be
-    a cached "not found". Nothing else ever goes into the query string."""
+    entry, so clients leave an old copy (or a cached "not found") behind on their own and the home server sees one
+    request per bucket and CDN location. It is not what keeps the file fresh: a bucket can be asked before it begins
+    or after it ended, so the freshness comes from SERVE_CACHE_CONTROL. Nothing else ever goes into the query string."""
     return f"{PUBLIC_URL}?t={int(now_s) // BUCKET_S}"
 
 

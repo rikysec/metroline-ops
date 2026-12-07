@@ -2,6 +2,7 @@
 paused; the app config entry), DEPLOYED as the source of repo_sha, the guard around heavy jobs (gate, sentinel, retry),
 the one-shot command inbox, the background wrapper, the check of a copy before it goes live (jobs.json, app_config.json),
 the paths of every script and the shipped jobs.json."""
+import calendar
 import importlib
 import json
 import os
@@ -142,9 +143,10 @@ def test_public_status_has_no_machine_data_and_private_has_it_all(agent):
 
     pub_text = (ops_pub / "status.json").read_text()
     pub = json.loads(pub_text)
-    assert set(pub) == {"schema", "tick", "heartbeat", "cities", "jobs"}
+    assert set(pub) == {"schema", "tick", "heartbeat", "cities", "jobs", "jobs_since"}
     assert pub["schema"] == 2
     assert pub["jobs"] == {"ok_job": "ok", "fail_job": "ko"}
+    assert list(pub["jobs_since"]) == ["fail_job"] and pub["tick"] <= pub["jobs_since"]["fail_job"] <= pub["heartbeat"]
     assert pub["cities"] == {"grid_fleet": {"baked": 120, "total": 1000}, "poi_fleet": {"baked": 58, "total": 1000},
                              "heritage_fleet": {"baked": 1000, "total": 1000},
                              "layer_sources": {"covered": 40, "pending": 957, "deferred": 3, "total": 1000},
@@ -257,10 +259,16 @@ def test_sentinel_stops_a_heavy_job_on_swap_growth_and_schedules_a_retry(agent):
     assert "[stopped by the guard: swap grew 300 MB" in log
     # stopped by design, to protect the other service: `paused` in the public status, not `ko` (no alert)
     assert js["last_stop"] == "guard"
-    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"heavy": "paused"}
+    public = read(agent.home / "data" / "demand" / "_ops" / "status.json")
+    assert public["jobs"] == {"heavy": "paused"}
+    # …with the time it was stopped, so that the probe can tell a pause of minutes from one of days
+    paused_since = public["jobs_since"]["heavy"]
+    assert js["public_state"] == "paused" and js["public_since"] == paused_since
+    assert abs(calendar.timegm(time.strptime(paused_since, "%Y-%m-%dT%H:%M:%SZ")) - time.time()) < 60
     # it stays paused while it waits for its retry, and while the gate keeps it waiting
     agent.main([])
-    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"heavy": "paused"}
+    public = read(agent.home / "data" / "demand" / "_ops" / "status.json")
+    assert public["jobs"] == {"heavy": "paused"} and public["jobs_since"] == {"heavy": paused_since}
     # the next run decides again: a clean one is ok, a failing one is ko
     FakeProbe.swap_after_start = None
     state_path = agent.home / "state" / "state.json"
@@ -271,7 +279,24 @@ def test_sentinel_stops_a_heavy_job_on_swap_growth_and_schedules_a_retry(agent):
     agent.main([])
     js = read(agent.home / "state" / "private_status.json")["jobs"]["heavy"]
     assert js["status"] == "failed (rc 3)" and "last_stop" not in js
-    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs"] == {"heavy": "ko"}
+    public = read(agent.home / "data" / "demand" / "_ops" / "status.json")
+    assert public["jobs"] == {"heavy": "ko"} and js["public_state"] == "ko"
+    assert public["jobs_since"] == {"heavy": js["public_since"]} and js["public_since"] >= paused_since
+    # a job that fails again keeps the time of its first failure; a good run clears it
+    first_failure = js["public_since"]
+    state = read(state_path)
+    state["jobs"]["heavy"]["public_since"] = first_failure = "2026-12-01T08:00:00Z"
+    state["jobs"]["heavy"]["last_run_epoch"] = 0
+    state_path.write_text(json.dumps(state))
+    agent.main([])
+    assert read(agent.home / "data" / "demand" / "_ops" / "status.json")["jobs_since"] == {"heavy": first_failure}
+    state = read(state_path)
+    state["jobs"]["heavy"]["last_run_epoch"] = 0
+    state_path.write_text(json.dumps(state))
+    agent.configure([job("heavy", "fleet/ok_job.py", heavy=True, guard_retry_minutes=60)], overrides)
+    agent.main([])
+    public = read(agent.home / "data" / "demand" / "_ops" / "status.json")
+    assert public["jobs"] == {"heavy": "ok"} and "jobs_since" not in public
 
 
 def test_sentinel_kills_a_job_that_ignores_sigterm(agent):
@@ -342,6 +367,19 @@ def test_public_doc_is_a_whitelist():
     assert doc == {"schema": 2, "tick": "t", "heartbeat": "h",
                    "jobs": {"a": "ok", "c": "ko", "d": "paused", "e": "ok", "f": "ko"},
                    "cities": {"poi_fleet": {"baked": 1, "total": 2}, "served": {"grid": 3, "poi": 4}}}
+    # since when a job is not ok: only a real time, only of the state the job is in now, never for a job that is ok
+    t = "2026-12-07T08:00:12Z"
+    doc = ops.public_doc("t", "h", {"a": {"last_rc": 0, "public_state": "ok", "public_since": t},
+                                    "c": {"last_rc": 2, "public_state": "ko", "public_since": t, "tail": "secret"},
+                                    "d": {"last_rc": -15, "last_stop": "guard", "public_state": "paused", "public_since": t},
+                                    "f": {"last_rc": 3, "public_state": "paused", "public_since": t},
+                                    "g": {"last_rc": 3, "public_state": "ko", "public_since": "this morning"},
+                                    "h": {"last_rc": 3, "public_state": "ko", "public_since": 1796630412},
+                                    "i": {"last_rc": True}},
+                         None, None, None)
+    assert doc["jobs"] == {"a": "ok", "c": "ko", "d": "paused", "f": "ko", "g": "ko", "h": "ko"}
+    assert doc["jobs_since"] == {"c": t, "d": t} and set(doc) == {"schema", "tick", "heartbeat", "cities", "jobs", "jobs_since"}
+    assert "jobs_since" not in ops.public_doc("t", "h", {"a": {"last_rc": 0}}, None, None, None)
     # the app config entry: schema, date and hash of a file that is in place, nothing else of the job's summary
     summary = {"checked": "2026-12-07T00:00:00Z", "action": "unchanged", "bytes": 594, "schema": 1, "updated": "2026-12-07",
                "sha12": "0123456789ab", "min_build": {"ios": 0}, "flags_off": ["store"], "message": ["en"]}
@@ -350,6 +388,11 @@ def test_public_doc_is_a_whitelist():
         assert doc["app_config"] == {"schema": 1, "updated": "2026-12-07", "sha12": "0123456789ab"}
     stamped = ops.public_doc("t", "h", {}, None, None, None, None, None, dict(summary, updated="2026-12-07T10:00:00Z"))
     assert stamped["app_config"]["updated"] == "2026-12-07T10:00:00Z"
+    # …and since when those bytes are published, when the summary says so with a real time
+    doc = ops.public_doc("t", "h", {}, None, None, None, None, None, dict(summary, since="2026-12-07T00:53:50Z"))
+    assert doc["app_config"] == {"schema": 1, "updated": "2026-12-07", "sha12": "0123456789ab", "since": "2026-12-07T00:53:50Z"}
+    for odd in ("2026-12-07", 1796630412, None, "2026-12-07T00:53:50+01:00"):
+        assert "since" not in ops.public_doc("t", "h", {}, None, None, None, None, None, dict(summary, since=odd))["app_config"]
     for bad in (dict(summary, action="error"), dict(summary, sha12="0123456789AB"), dict(summary, sha12="0123"),
                 dict(summary, sha12=None), dict(summary, schema="1"), dict(summary, schema=True),
                 dict(summary, updated="today"), dict(summary, updated=20261207), {"action": "published"}, "junk", None):
@@ -408,12 +451,18 @@ def test_controllo_checks_this_copy(agent, capsys):
 
 def test_controllo_refuses_a_copy_with_an_invalid_app_config(agent, capsys, monkeypatch):
     """The deploy runs --controllo on the new release before it goes live: an app config that the job could not
-    publish (a misspelt key, a forced update with no store link, a file that is not there) stops the deploy."""
+    publish (a misspelt key, a forced update with no store link or to a build that is not released, a file that is
+    not there) stops the deploy."""
     agent.configure([job("ok_job", "fleet/ok_job.py")])
     source = agent.repo / "app_config.json"
     good = json.loads(source.read_text())
     for change, needle in ((lambda d: d["platforms"]["ios"].update(min_buid=3), "unknown key 'min_buid'"),
-                           (lambda d: d["platforms"]["ios"].update(min_build=3), "store_url: needed when min_build is above 0"),
+                           (lambda d: (d["_released"].update(ios=3), d["platforms"]["ios"].update(min_build=3)),
+                            "store_url: needed when min_build is above 0"),
+                           # a build nobody can install: the one mistake that would lock every player out
+                           (lambda d: d["platforms"]["ios"].update(min_build=1200, store_url="https://apps.apple.com/app/id1"),
+                            "1200 is above the newest released build (_released.ios = 0)"),
+                           (lambda d: d.pop("_released"), "_released is missing"),
                            (lambda d: d["flags"].update(pro_engine=False), "unknown switch 'pro_engine'"),
                            (lambda d: d.update(schema=2), "schema: must be 1")):
         doc = json.loads(json.dumps(good))
@@ -445,7 +494,8 @@ def test_the_app_config_job_publishes_the_file_and_the_status_says_which(agent):
     assert set(pub) == {"schema", "tick", "heartbeat", "cities", "jobs", "app_config"}
     assert pub["jobs"] == {"app_config": "ok"}
     assert pub["app_config"] == {"schema": 1, "updated": json.loads(body)["updated"],
-                                 "sha12": hashlib.sha256(body).hexdigest()[:12]}
+                                 "sha12": hashlib.sha256(body).hexdigest()[:12], "since": pub["app_config"]["since"]}
+    assert pub["tick"] <= pub["app_config"]["since"] <= pub["heartbeat"]         # published in this very tick
     priv = read(agent.home / "state" / "private_status.json")
     assert priv["app_config"]["action"] == "published" and priv["app_config"]["flags_off"] == []
     # a source that got past the deploy checks all the same: ko, the served file stays, the status no longer vouches

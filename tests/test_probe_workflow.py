@@ -22,8 +22,9 @@ def test_it_runs_every_15_minutes_and_by_hand():
     assert (hour, day, month, weekday) == ("*", "*", "*", "*") and len(minutes) == 4
     assert all((b - a) % 60 == 15 for a, b in zip(minutes, minutes[1:] + minutes[:1]))
     assert 0 not in minutes                                    # scheduled runs are delayed most at the top of the hour
-    # the reminder about a quiet repository fires in the first run of its hour: there must be exactly one
-    assert sum(m < 15 for m in minutes) == 1
+    # the reminders (a quiet repository, a daily job that is ko) fail every run that starts within one hour: four at
+    # most, however late GitHub starts them
+    assert len(minutes) == P.ALERT_FIRST_S // (15 * 60) == 4
     assert re.search(r"^  workflow_dispatch:", CODE, re.M) and "test_alert:" in CODE
     assert "pull_request" not in CODE and re.search(r"^  push:", CODE, re.M) is None
 
@@ -46,7 +47,7 @@ def test_it_runs_the_script_of_the_commit_within_its_time():
     assert 'PROBE_LAST_COMMIT_EPOCH=$(git -C src log -1 --format=%ct)" >> "$GITHUB_ENV"' in CODE
     assert "PROBE_TEST_ALERT: ${{ inputs.test_alert }}" in CODE
     timeout = int(re.search(r"timeout-minutes: (\d+)", CODE).group(1))
-    worst = P.ATTEMPTS * 2 * P.TIMEOUT_S + (P.ATTEMPTS - 1) * P.WAIT_S
+    worst = P.ATTEMPTS * P.REQUESTS_PER_LOOK * P.TIMEOUT_S + (P.ATTEMPTS - 1) * P.WAIT_S
     assert worst < (timeout - 2) * 60 and timeout <= 14       # ends before the next run starts
     assert re.search(r"^    name: data\.metroline\.app$", CODE, re.M) and re.search(r"^name: probe$", CODE, re.M)
     assert "runs-on: ubuntu-latest" in CODE

@@ -1,7 +1,9 @@
 """probe/check.py, the external probe of data.metroline.app: what makes a run fail (unreachable, not 200, a stale
-heartbeat, a job that is ko, a missing or invalid app config file), what does not (one hiccup, a job paused by the
-guard), the maintenance windows, the reminder that keeps the probe itself alive, and the HTTP client against a
-local server. Offline, standard library only."""
+heartbeat, a job of every tick that is ko, a missing or invalid app config file, the apps' own address giving nothing
+usable or an old file), what does not (one hiccup, a job paused by the guard), what fails a run only now and then (a
+daily job that is ko, a job paused for days), the CDN's time-to-live seen from the age of a cached copy, the
+maintenance windows, the reminder that keeps the probe itself alive, and the HTTP client against a local server.
+Offline, standard library only."""
 import calendar
 import hashlib
 import json
@@ -20,8 +22,10 @@ import app_config as A  # noqa: E402
 import check as P  # noqa: E402
 
 NOW = calendar.timegm((2027, 1, 20, 9, 0, 0))            # 2027-01-20T09:00:00Z
-CONFIG, _ = A.build(A.load(os.path.join(ROOT, "app_config.json"))[0])
+CONFIG, _ = A.build_source(A.load(os.path.join(ROOT, "app_config.json"))[0])
 SHA = hashlib.sha256(CONFIG).hexdigest()[:12]
+OLDER = CONFIG.replace(b'"rewarded_ads": true', b'"rewarded_ads": false')      # a valid file, not the published one
+OLDER_SHA = hashlib.sha256(OLDER).hexdigest()[:12]
 
 
 def stamp(t):
@@ -33,24 +37,27 @@ def status(age_s=120, jobs=None, app=True, **extra):
            "jobs": {"app_config": "ok", "health": "ok", "pinned_terrain": "ok", "poi_fleet": "ok", "grid_fleet": "ok",
                     "layer_sources": "ok", "heritage_fleet": "ok"} if jobs is None else jobs}
     if app:
-        doc["app_config"] = {"schema": 1, "updated": "2026-12-07", "sha12": SHA}
+        doc["app_config"] = {"schema": 1, "updated": "2026-12-07", "sha12": SHA, "since": stamp(NOW - 3 * 86400)}
     doc.update(extra)
     return doc
 
 
-def ok(body):
-    return {"status": 200, "body": body if isinstance(body, bytes) else json.dumps(body).encode(), "error": None}
+def ok(body, age=None):
+    return {"status": 200, "body": body if isinstance(body, bytes) else json.dumps(body).encode(), "error": None,
+            "age": age}
 
 
 def answer(code):
-    return {"status": code, "body": b"", "error": None}
+    return {"status": code, "body": b"", "error": None, "age": None}
 
 
-DOWN = {"status": None, "body": b"", "error": "URLError: timed out"}
+DOWN = {"status": None, "body": b"", "error": "URLError: timed out", "age": None}
 
 
 class Host:
-    """A scripted data host: one (status answer, config answer) pair per attempt; the last pair repeats."""
+    """A scripted data host: one look per attempt, the last one repeats. A look is (status answer, app config answer
+    past the cache[, the answer at the address the apps ask for[, the answer at the canary address]]); the two that
+    read the CDN's cache default to the app config answer, as on a CDN that holds the current file."""
 
     def __init__(self, *looks):
         self.looks, self.asked, self.slept, self.lines, self.t = list(looks), [], [], [], NOW
@@ -58,7 +65,13 @@ class Host:
     def fetch(self, url, now):
         look = self.looks[min(self.attempt(), len(self.looks) - 1)]
         self.asked.append(url)
-        return look[0] if url == P.STATUS_URL else look[1]
+        if now is not None:                       # past the cache: the status page and the app config file
+            assert url in (P.STATUS_URL, P.CONFIG_URL) and int(now) == int(self.t)
+            return look[0] if url == P.STATUS_URL else look[1]
+        if url == P.CANARY_URL:
+            return look[3] if len(look) > 3 else look[1]
+        assert url == A.url(self.t)               # exactly what an app launched now asks for
+        return look[2] if len(look) > 2 else look[1]
 
     def attempt(self):
         return len(self.slept)
@@ -79,8 +92,11 @@ def test_a_healthy_host_passes_at_the_first_look():
     host = Host(HEALTHY)
     result = host.run()
     assert result["rc"] == 0 and result["ok"] and result["attempts"] == 1 and host.slept == []
-    assert host.asked == [P.STATUS_URL, P.CONFIG_URL]
+    # the status page and the file past the cache, then the file as the apps ask for it and at the canary address
+    assert host.asked == [P.STATUS_URL, P.CONFIG_URL, A.url(NOW), P.CANARY_URL]
+    assert host.asked[2] == "https://data.metroline.app/demand/app_config.json?t=6001452" and P.CANARY_URL.endswith("?t=0")
     assert "heartbeat 2 min ago" in result["notes"] and "7/7 jobs ok" in result["notes"]
+    assert "the apps are served that same file" in result["notes"] and result["held"] == []
     assert any(n.startswith(f"app config {SHA} updated") and "switches off: none" in n for n in result["notes"])
     assert host.lines[0].startswith("ok at attempt 1/5") and not any("::error" in ln for ln in host.lines)
 
@@ -106,7 +122,8 @@ def test_a_host_that_stays_down_fails_after_a_few_minutes():
     assert host.asked == [P.STATUS_URL] * 5
     # "a few minutes": long enough to ride out a restart, short enough for a run every 15 minutes
     assert 180 <= (P.ATTEMPTS - 1) * P.WAIT_S <= 360
-    assert P.ATTEMPTS * 2 * P.TIMEOUT_S + (P.ATTEMPTS - 1) * P.WAIT_S < 12 * 60          # the workflow's timeout
+    assert P.REQUESTS_PER_LOOK == 4
+    assert P.ATTEMPTS * P.REQUESTS_PER_LOOK * P.TIMEOUT_S + (P.ATTEMPTS - 1) * P.WAIT_S < 12 * 60   # the workflow's timeout
 
 
 @pytest.mark.parametrize("look, needle", [
@@ -122,8 +139,9 @@ def test_a_host_that_stays_down_fails_after_a_few_minutes():
     ((ok(status(age_s=-40 * 60)), ok(CONFIG)), "the heartbeat is 36 minutes in the future"),
     ((ok(status(heartbeat="yesterday")), ok(CONFIG)), "the status page has no heartbeat"),
     ((ok(status(heartbeat=None)), ok(CONFIG)), "the status page has no heartbeat"),
-    ((ok(status(jobs={"app_config": "ok", "health": "ok", "poi_fleet": "ko"})), ok(CONFIG)), "job poi_fleet is 'ko'"),
     ((ok(status(jobs={"app_config": "ko", "health": "ok"})), ok(CONFIG)), "job app_config is 'ko'"),
+    ((ok(status(jobs={"app_config": "ok", "health": "ko"}, jobs_since={"health": stamp(NOW - 7200)})), ok(CONFIG)),
+     "job health is 'ko' since 2027-01-20T07:00:00Z"),
     ((ok(status(jobs={"app_config": "ok", "health": "ok", "x": "running"})), ok(CONFIG)), "job x is 'running'"),
     ((ok(status(jobs={"app_config": "ok", "health": "ok", "x": None})), ok(CONFIG)), "job x is None"),
     ((ok(status(jobs={"health": "ok"})), ok(CONFIG)), "job app_config is not in the status"),
@@ -144,6 +162,19 @@ def test_a_host_that_stays_down_fails_after_a_few_minutes():
      f"is not the one the server published ({SHA})"),
     ((ok(status(app=False)), ok(CONFIG)), "the status page does not say which app config file is published"),
     ((ok(status(app_config={"sha12": 5})), ok(CONFIG)), "the status page does not say which app config file is published"),
+    # the address the apps ask for: nothing usable there means no minimum build and no switch for anybody
+    ((ok(status()), ok(CONFIG), answer(404)),
+     "the app config file at the address the apps ask for answered 404: the apps get no file"),
+    ((ok(status()), ok(CONFIG), answer(530)), "at the address the apps ask for answered 530 (the CDN cannot reach the server)"),
+    ((ok(status()), ok(CONFIG), DOWN), "at the address the apps ask for is unreachable"),
+    ((ok(status()), ok(CONFIG), ok(b"<html>Just a moment...</html>")), "is not a file an app can use"),
+    ((ok(status()), ok(CONFIG), ok(CONFIG.replace(b'"schema": 1', b'"schema": 2'))), "is not a file an app can use"),
+    ((ok(status()), ok(CONFIG), ok(CONFIG + b" " * A.MAX_BYTES)), "is not a file an app can use"),
+    # …and an older file there, long after the new one was published, is the CDN holding a copy
+    ((ok(status()), ok(CONFIG), ok(OLDER)),
+     f"the apps are served an older app config file ({OLDER_SHA}) than the one published at 2027-01-17T09:00:00Z ({SHA})"),
+    ((ok(status(app_config={"schema": 1, "updated": "2026-12-07", "sha12": SHA})), ok(CONFIG), ok(OLDER)),
+     f"the apps are served an older app config file ({OLDER_SHA}) than the one ({SHA})"),
 ])
 def test_what_makes_a_run_fail(look, needle):
     host = Host(look)
@@ -155,8 +186,8 @@ def test_what_makes_a_run_fail(look, needle):
 
 def test_the_heartbeat_limit_is_thirty_minutes():
     assert P.HEARTBEAT_MAX_S == 30 * 60
-    doc, problems, notes = P.check_status(ok(status(age_s=30 * 60)), NOW)
-    assert doc["schema"] == 2 and problems == [] and "heartbeat 30 min ago" in notes
+    doc, problems, notes, soft = P.check_status(ok(status(age_s=30 * 60)), NOW)
+    assert doc["schema"] == 2 and problems == [] and "heartbeat 30 min ago" in notes and soft == []
     assert P.check_status(ok(status(age_s=30 * 60 + 1)), NOW)[1] == [
         "the heartbeat is 31 minutes old (limit 30): the server or its data agent is down"]
     assert P.check_status(ok(status(age_s=-600)), NOW)[1] == []                       # a clock a little ahead is fine
@@ -177,17 +208,159 @@ def test_a_job_paused_by_the_guard_is_not_an_alert():
 
 
 def test_every_problem_of_a_look_is_reported():
-    doc = status(age_s=45 * 60, jobs={"app_config": "ok", "health": "ko", "grid_fleet": "ko"})
+    doc = status(age_s=45 * 60, jobs={"app_config": "ok", "health": "ko", "grid_fleet": "ko"},
+                 jobs_since={"grid_fleet": stamp(NOW - 5 * 3600)})
     host = Host((ok(doc), answer(404)))
-    problems = host.run()["problems"]
-    assert len(problems) == 4 and "heartbeat" in problems[0] and "the app config file answered 404" in problems[-1]
+    result = host.run()
+    problems = result["problems"]
+    assert len(problems) == 4 and "heartbeat" in problems[0] and "job health is 'ko'" in problems[1]
+    assert "the app config file answered 404" in problems[2]
+    # an alert that goes out anyway also carries the findings that would not have failed a run on their own
+    assert problems[3] == "job grid_fleet is 'ko' since 2027-01-20T04:00:00Z (it stays so until its next good run)"
+    assert result["held"] == []
+    # with the file itself missing, the apps' address and the canary are not asked: they would only repeat it
+    assert host.asked == [P.STATUS_URL, P.CONFIG_URL] * 5
+
+
+# ------------------------------------------------------------------------------------------------ now and then
+def jobs_with(name, state):
+    return {"app_config": "ok", "health": "ok", "poi_fleet": "ok", name: state}
+
+
+def test_a_daily_job_that_is_ko_alerts_in_its_first_hour_and_then_once_a_day():
+    """`ko` lasts until the job's next good run: 12 hours for the POI fleet, a day for the daily jobs. One failed run
+    of a job that does not touch the players must not fail 96 probe runs."""
+    assert P.ALERT_FIRST_S == 3600 and P.ALERT_EVERY_S == 86400
+
+    def look(ago_s):
+        return Host((ok(status(jobs=jobs_with("pinned_terrain", "ko"), jobs_since={"pinned_terrain": stamp(NOW - ago_s)})),
+                     ok(CONFIG)))
+
+    text = "job pinned_terrain is 'ko' since {} (it stays so until its next good run)"
+    for ago in (0, 6 * 60, 51 * 60, 3599):                                   # the first hour: every run fails
+        host = look(ago)
+        result = host.run()
+        assert result["rc"] == 1 and result["problems"] == [text.format(stamp(NOW - ago))], ago
+        assert len(host.slept) == 4 and host.lines[-1].startswith("::error title=data.metroline.app is down or unhealthy::")
+    for ago in (3600, 2 * 3600, 6 * 3600, 23 * 3600 + 3599):                 # the rest of the day: green, and it says so
+        host = look(ago)
+        result = host.run()
+        assert result["rc"] == 0 and result["ok"] and result["problems"] == [] and host.slept == [], ago
+        assert result["held"] == [text.format(stamp(NOW - ago))]
+        assert result["title"] == "data.metroline.app: ok, with something to look at (no alert at this run)"
+        assert host.lines[-1].startswith("::warning title=data.metroline.app: ok, with something to look at")
+        summary = P.summary_markdown(result)
+        assert summary.startswith("### data.metroline.app: ok, with something to look at (no alert at this run)\n\n- heartbeat")
+        assert "Not failing this run for these" in summary and "- job pinned_terrain is 'ko' since" in summary
+    for ago in (86400, 86400 + 1800, 3 * 86400 + 3599):                      # still there a day later: one hour again
+        assert look(ago).run()["rc"] == 1, ago
+    assert look(86400 + 3600).run()["rc"] == 0 and look(-120).run()["rc"] == 1          # a clock a little ahead: alert
+    # at most four scheduled runs (one every 15 minutes) start within an hour
+    assert P.ALERT_FIRST_S // (15 * 60) == 4
+
+
+def test_the_window_is_counted_from_the_start_of_the_run():
+    """A run looks up to five times in four minutes: whether a finding alerts is decided once, when the run starts."""
+    host = Host((ok(status(jobs=jobs_with("poi_fleet", "ko"), jobs_since={"poi_fleet": stamp(NOW - 3599)})), ok(CONFIG)))
+    result = host.run()
+    assert result["rc"] == 1 and result["attempts"] == 5                    # the last looks are past the hour: it still alerts
+    assert P.alert_due(NOW - 3599, NOW) and not P.alert_due(NOW - 3599, NOW + 240)
+
+
+def test_without_a_time_in_the_status_a_ko_job_alerts_in_the_first_hour_of_every_six():
+    """A server whose agent does not publish `jobs_since` yet (or a job whose state is older than that field)."""
+    for hour, due in ((0, True), (6, True), (12, True), (18, True), (1, False), (5, False), (9, False), (23, False)):
+        for minute in (0, 7, 59):
+            t = calendar.timegm((2027, 1, 20, hour, minute, 0))
+            assert P.alert_due(None, t) is due
+            host = Host((ok(status(jobs=jobs_with("poi_fleet", "ko"), heartbeat=stamp(t - 60))), ok(CONFIG)))
+            host.t = t
+            result = host.run()
+            assert result["rc"] == (1 if due else 0), (hour, minute)
+            assert ("job poi_fleet is 'ko' (it stays so until its next good run)" in (result["problems"] if due else result["held"]))
+    # a time that is not one is the same as none
+    doc, problems, notes, soft = P.check_status(ok(status(jobs=jobs_with("poi_fleet", "ko"), jobs_since={"poi_fleet": "x"})), NOW)
+    assert problems == [] and soft == [{"text": "job poi_fleet is 'ko' (it stays so until its next good run)", "since": None}]
+    assert P.check_status(ok(status(jobs=jobs_with("poi_fleet", "ko"), jobs_since=["poi_fleet"])), NOW)[3][0]["since"] is None
+
+
+def test_the_jobs_of_every_tick_alert_at_every_run():
+    """app_config and health run at every tick or every 10 minutes: `ko` there does not last by itself, it is a fault
+    that is still there (the file server's headers, a file that cannot be published)."""
+    for name in P.ALWAYS_LISTED:
+        doc = status(jobs={**{n: "ok" for n in P.ALWAYS_LISTED}, name: "ko"}, jobs_since={name: stamp(NOW - 5 * 3600)})
+        result = Host((ok(doc), ok(CONFIG))).run()
+        assert result["rc"] == 1 and result["problems"] == [f"job {name} is 'ko' since 2027-01-20T04:00:00Z"]
+
+
+def test_a_job_paused_for_more_than_two_days_alerts_like_a_ko_one():
+    assert P.PAUSED_MAX_S == 48 * 3600
+
+    def look(ago_s):
+        return Host((ok(status(jobs=jobs_with("grid_fleet", "paused"), jobs_since={"grid_fleet": stamp(NOW - ago_s)})),
+                     ok(CONFIG)))
+
+    for ago in (60, 47 * 3600, 48 * 3600):                                   # by design: not even a held finding
+        result = look(ago).run()
+        assert result["rc"] == 0 and result["held"] == [] and result["title"] == "data.metroline.app: ok"
+        assert "job grid_fleet is paused by the guard (by design)" in result["notes"]
+    result = look(48 * 3600 + 60).run()                                      # the hour after the 48th: alert
+    assert result["rc"] == 1 and result["problems"] == [
+        "job grid_fleet has been paused by the guard for 48 hours since 2027-01-18T08:59:00Z: it has not finished a run "
+        "in all that time"]
+    assert look(49 * 3600 + 60).run()["rc"] == 0 and look(49 * 3600 + 60).run()["held"] != []     # then quiet…
+    assert look(72 * 3600 + 60).run()["rc"] == 1                             # …and again a day later
+    # without a time in the status nobody can tell how long: it stays "by design", as before
+    assert Host((ok(status(jobs=jobs_with("grid_fleet", "paused"))), ok(CONFIG))).run()["held"] == []
+
+
+# ------------------------------------------------------------------------------------------------ what the apps get
+def test_the_apps_may_get_the_previous_file_for_ten_minutes_after_a_change():
+    """The CDN may hold a copy for 5 minutes (the header the file is served with); the probe allows twice that."""
+    assert P.STALE_GRACE_S == 2 * A.SERVE_MAX_AGE_S == 600
+
+    def look(ago_s):
+        entry = {"schema": 1, "updated": "2026-12-07", "sha12": SHA, "since": stamp(NOW - ago_s)}
+        return Host((ok(status(app_config=entry)), ok(CONFIG), ok(OLDER)))
+
+    for ago in (0, 240, 600):
+        result = look(ago).run()
+        assert result["rc"] == 0, ago
+        assert (f"the apps are still served the previous app config file ({OLDER_SHA}): the new one was published "
+                f"{ago // 60} min ago (allowed: 10)") in result["notes"]
+    result = look(601).run()
+    assert result["rc"] == 1 and "the CDN is holding a copy longer than it may" in result["problems"][0]
+    # the CDN gives the new file at a later look of the same run: no alert
+    late = Host((ok(status(app_config={"schema": 1, "updated": "2026-12-07", "sha12": SHA})), ok(CONFIG), ok(OLDER)), HEALTHY)
+    assert late.run()["rc"] == 0 and late.slept == [60]
+
+
+def test_the_age_of_a_cached_copy_shows_a_cdn_that_ignores_the_five_minutes(monkeypatch):
+    """The canary address is asked by nobody else, so only the CDN's own time-to-live renews its copy."""
+    assert P.CDN_MAX_AGE_S == 2 * A.SERVE_MAX_AGE_S and P.CDN_MUST_HONOUR_MAX_AGE is False
+    for age in (None, 0, 299, 600):                                           # no cached copy, or a young one: fine
+        result = Host((ok(status()), ok(CONFIG), ok(CONFIG), ok(CONFIG, age=age))).run()
+        assert result["rc"] == 0 and not any("CDN" in n for n in result["notes"]), age
+    host = Host((ok(status()), ok(CONFIG), ok(CONFIG), ok(CONFIG, age=5 * 3600)))
+    result = host.run()
+    text = ("the CDN gave a copy of the app config file that it has held for 5 hours: the server allows 5 minutes, so "
+            "the CDN's cache rule ignores the server's header and a change could reach some players that late")
+    assert result["rc"] == 0 and f"warning: {text}" in result["notes"]       # a warning until the switch is on
+    assert f"::warning title=The CDN keeps the app config file too long::{text}" in host.lines
+    assert P.check_cdn(ok(CONFIG, age=601)) == ([], ["warning: " + text.replace("5 hours", "10 minutes")])
+    for nothing in (answer(404), DOWN, ok(CONFIG, age=True), ok(CONFIG, age="900")):
+        assert P.check_cdn(nothing) == ([], [])
+    monkeypatch.setattr(P, "CDN_MUST_HONOUR_MAX_AGE", True)                   # once the CDN rule is in place: an alert
+    result = Host((ok(status()), ok(CONFIG), ok(CONFIG), ok(CONFIG, age=5 * 3600))).run()
+    assert result["rc"] == 1 and result["problems"] == [text]
 
 
 def test_a_changed_app_config_passes_when_the_status_agrees():
     doc = A.load(os.path.join(ROOT, "app_config.json"))[0]
     doc["flags"]["pro_engines"] = False
+    doc["_released"]["ios"] = 14
     doc["platforms"]["ios"].update(min_build=12, min_version="1.2", store_url="https://apps.apple.com/app/id0000000000")
-    body, problems = A.build(doc)
+    body, problems = A.build_source(doc)
     assert problems == []
     sha = hashlib.sha256(body).hexdigest()[:12]
     host = Host((ok(status(app_config={"schema": 1, "updated": doc["updated"], "sha12": sha})), ok(body)))
@@ -253,14 +426,17 @@ def at(hour, minute=7):
     return calendar.timegm((2027, 3, 1, hour, minute, 0))
 
 
-def test_a_quiet_repository_is_announced_once_a_day_before_github_stops_the_schedule():
+def test_a_quiet_repository_is_announced_every_morning_before_github_stops_the_schedule():
     """GitHub disables the scheduled workflows of a public repository after 60 days without a commit."""
     assert P.REPO_QUIET_MAX_S == 50 * 86400
     now = at(8)
     assert P.repo_quiet_problem(now - 49 * 86400, now) is None
     msg = P.repo_quiet_problem(now - 51 * 86400, now)
     assert msg.startswith("this repository has had no commit for 51 days") and "Push any commit" in msg
-    for hour, minute in ((8, 22), (8, 15), (7, 52), (9, 7), (20, 7)):               # every other run of the day: quiet
+    # scheduled runs start late or are skipped: every run of that hour reminds (at most four), not only the first
+    for hour, minute in ((8, 0), (8, 16), (8, 22), (8, 59)):
+        assert P.repo_quiet_problem(at(hour, minute) - 51 * 86400, at(hour, minute)) is not None
+    for hour, minute in ((7, 59), (9, 0), (9, 7), (20, 7)):                         # every other run of the day: quiet
         assert P.repo_quiet_problem(at(hour, minute) - 51 * 86400, at(hour, minute)) is None
     assert P.repo_quiet_problem(None, now) is None and P.repo_quiet_problem("x", now) is None
     # in a run: the data host is fine, the run fails with that one message
@@ -314,10 +490,12 @@ class _Server(BaseHTTPRequestHandler):
     def do_GET(self):
         type(self).seen.append((self.path, self.headers.get("User-Agent"), self.headers.get("Cookie")))
         path = self.path.split("?")[0]
-        if path == "/ok":
+        if path in ("/ok", "/cached", "/odd-age"):
             body = b'{"fine": true}'
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
+            if path != "/ok":
+                self.send_header("Age", "4321" if path == "/cached" else "-5")
             self.end_headers()
             self.wfile.write(body)
         elif path == "/moved":
@@ -345,11 +523,15 @@ def test_fetch_asks_past_the_cache_as_a_browser_and_follows_nothing(monkeypatch)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
     try:
-        assert P.fetch(base + "/ok", 1800000000.9) == {"status": 200, "body": b'{"fine": true}', "error": None}
+        assert P.fetch(base + "/ok", 1800000000.9) == {"status": 200, "body": b'{"fine": true}', "error": None, "age": None}
         path, agent, cookie = _Server.seen[-1]
         assert path == "/ok?t=1800000000" and agent == P.USER_AGENT and cookie is None
         assert P.fetch(base + "/moved", NOW)["status"] == 302 and len(_Server.seen) == 2      # the redirect is not followed
-        assert P.fetch(base + "/gone", NOW) == {"status": 530, "body": b"", "error": None}
+        assert P.fetch(base + "/gone", NOW) == {"status": 530, "body": b"", "error": None, "age": None}
+        # without a time the address is asked exactly as it is, and the age of the CDN's copy is read
+        assert P.fetch(base + "/cached?t=6000000", None) == {"status": 200, "body": b'{"fine": true}', "error": None, "age": 4321}
+        assert _Server.seen[-1][0] == "/cached?t=6000000"
+        assert P.fetch(base + "/odd-age", None)["age"] is None
         assert len(P.fetch(base + "/huge", NOW)["body"]) == P.MAX_BODY + 1                       # read is bounded
     finally:
         srv.shutdown()

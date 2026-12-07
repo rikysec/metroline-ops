@@ -5,24 +5,34 @@ The data host is one home server: when it goes down, nothing on it can say so. T
 GitHub-hosted runner, reads two PUBLIC addresses and exits 1 when something is wrong, so that GitHub's own
 "run failed" e-mail reaches the owner of the repository. No secret, no third-party service, no personal data.
 
-It fails when, for every one of 5 attempts a minute apart (a single hiccup never alerts):
+It fails when, for every one of 5 looks a minute apart (a single hiccup never alerts):
 
   * https://data.metroline.app/demand/_ops/status.json does not answer 200 with JSON, or
   * its heartbeat is older than 30 minutes (the agent refreshes it every 5: the server or the agent is down), or
-  * a job of the status is `ko`, or the jobs that run at every tick (app_config, health) are not listed
-    (`paused` = stopped by the guard to protect the other service on that machine: by design, never an alert), or
+  * a job that runs at every tick (app_config, health) is `ko` or not listed, or
   * https://data.metroline.app/demand/app_config.json (the file the apps read at launch, docs/APP_CONFIG.md) is
-    missing, is not valid under fleet/app_config.py, or is not the file the server says it published.
+    missing, is not valid under fleet/app_config.py, or is not the file the server says it published; or the
+    address the apps themselves ask for (the same file with their 5-minute bucket) does not give a usable file, or
+    still gives an older one more than 10 minutes after the new one was published.
 
-Both addresses are asked with a fresh query string, so the answer comes from the server, not from the CDN's cache,
-and with a browser User-Agent (the CDN refuses the default one of HTTP libraries).
+Two findings do not touch the players and would otherwise repeat for hours, so they fail a run only now and then
+(alert_due): a job that is `ko` and runs once or twice a day stays `ko` until its next good run, and a job the guard
+has kept `paused` for more than 48 hours. They fail the runs of their first hour, then those of one hour a day while
+they last; every other run stays green and says so in its summary. (`paused` for less than that is by design: the
+guard stopped the job to protect the other service on that machine.)
+
+The status page and the app config file are asked with a fresh query string, so the answer comes from the server and
+not from the CDN's cache; the apps' address and one fixed address (`?t=0`, which nobody else asks) are asked as they
+are, to see what the CDN's cache gives: a copy older than the 5 minutes the server allows means the CDN ignores that
+header, and a change could then reach some players late (a warning in the summary until CDN_MUST_HONOUR_MAX_AGE is
+switched on, a failure after). All with a browser User-Agent (the CDN refuses the default one of HTTP libraries).
 
 Planned maintenance: probe/maintenance.json lists windows (UTC, at most 7 days each) during which a failure is
 printed as a warning and the run stays green. A window ends on its own, so the silence cannot be forgotten.
 
 The probe also watches itself: GitHub switches the scheduled workflows of a public repository off after 60 days
-without a commit. From the 50th quiet day one run a day (the first after 08:00 UTC) fails with that message, until a
-commit is pushed.
+without a commit. From the 50th quiet day the runs that start between 08:00 and 09:00 UTC fail with that message
+(scheduled runs start late or are skipped: a narrower window could be missed every day), until a commit is pushed.
 
     python3 probe/check.py                    what the workflow runs
     python3 probe/check.py --once             one attempt, no waiting (to try it by hand)
@@ -52,20 +62,37 @@ import app_config  # noqa: E402
 
 STATUS_URL = "https://data.metroline.app/demand/_ops/status.json"
 CONFIG_URL = app_config.PUBLIC_URL
+CANARY_URL = f"{CONFIG_URL}?t=0"              # the app config file at a bucket no app asks for: only the CDN's own
+#                                               time-to-live renews its cached copy, so its age shows that time-to-live
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 HEARTBEAT_MAX_S = 30 * 60
 ATTEMPTS = 5
 WAIT_S = 60
-TIMEOUT_S = 20
+TIMEOUT_S = 15
+REQUESTS_PER_LOOK = 4                         # status, app config (fresh), app config (as the apps ask), canary
 MAX_BODY = 1 << 20
 ALWAYS_LISTED = ("app_config", "health")      # light jobs due at every tick: missing = the agent is not running jobs
 QUIET_STATES = ("ok", "paused")
+PAUSED_MAX_S = 48 * 3600                      # a job the guard keeps paused longer than this is worth a look
+ALERT_FIRST_S = 3600                          # a finding that does not touch the players fails the runs of its first hour…
+ALERT_EVERY_S = 86400                         # …and then those of one hour a day for as long as it lasts
+FALLBACK_EVERY_H = 6                          # when the status does not say since when: the first hour of every 6 (UTC)
+# The apps may still be served the previous app config file this long after a new one is published: the 5 minutes the
+# CDN may keep a copy (app_config.SERVE_MAX_AGE_S) and as much again for the clocks and the tick that publishes.
+STALE_GRACE_S = 2 * app_config.SERVE_MAX_AGE_S
+CDN_MAX_AGE_S = 2 * app_config.SERVE_MAX_AGE_S     # a cached copy older than this: the CDN ignores the server's header
+# False: a CDN that keeps the app config file longer than the server allows is a warning in the run summary.
+# True: it fails the run. Switch it on once the CDN's cache rule for /demand/ follows the server's headers (README,
+# "The app config file", Freshness), so that a later change of that rule is noticed.
+CDN_MUST_HONOUR_MAX_AGE = False
 MAINTENANCE_FILE = os.path.join(HERE, "maintenance.json")
 MAINTENANCE_MAX_S = 7 * 86400
 REPO_QUIET_MAX_S = 50 * 86400                 # GitHub stops the schedule of a public repository after 60 quiet days
-REMINDER_HOUR_UTC = 8                         # the quiet-repository reminder: the first run of this hour, once a day
+REMINDER_HOUR_UTC = 8                         # the quiet-repository reminder: every run that starts in this hour
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 TITLE_OK = "data.metroline.app: ok"
+TITLE_HELD = "data.metroline.app: ok, with something to look at (no alert at this run)"
+TITLE_CDN = "The CDN keeps the app config file too long"
 TITLE_DOWN = "data.metroline.app is down or unhealthy"
 TITLE_SILENCED = "data.metroline.app is down or unhealthy (alert silenced)"
 TITLE_QUIET = "The probe is about to be switched off"
@@ -80,17 +107,28 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def fetch(url: str, now: float) -> dict:
-    """GET `url` past the CDN's cache. {"status": int or None, "body": bytes, "error": text or None}."""
-    req = urllib.request.Request(f"{url}?t={int(now)}", headers={"User-Agent": USER_AGENT, "Accept": "application/json",
-                                                               "Cache-Control": "no-cache"})
+def _age(headers):
+    """Seconds the CDN has held the copy it answered with (its `Age` header), else None."""
+    try:
+        age = int(str(headers.get("Age", "")).strip())
+        return age if age >= 0 else None
+    except (AttributeError, ValueError):
+        return None
+
+
+def fetch(url: str, now) -> dict:
+    """GET `url`: past the CDN's cache when `now` is a time (a query string nobody asked before), exactly as it is
+    when `now` is None (what the CDN's cache gives). {"status": int or None, "body": bytes, "error": text or None,
+    "age": seconds the CDN held the copy, or None}."""
+    address = url if now is None else f"{url}?t={int(now)}"
+    req = urllib.request.Request(address, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
         with _OPENER.open(req, timeout=TIMEOUT_S) as r:
-            return {"status": r.status, "body": r.read(MAX_BODY + 1), "error": None}
+            return {"status": r.status, "body": r.read(MAX_BODY + 1), "error": None, "age": _age(r.headers)}
     except urllib.error.HTTPError as e:
-        return {"status": e.code, "body": b"", "error": None}
+        return {"status": e.code, "body": b"", "error": None, "age": _age(e.headers)}
     except Exception as e:  # noqa: BLE001
-        return {"status": None, "body": b"", "error": f"{type(e).__name__}: {e}"[:200]}
+        return {"status": None, "body": b"", "error": f"{type(e).__name__}: {e}"[:200], "age": None}
 
 
 def parse_time(text):
@@ -112,18 +150,24 @@ def _answer_problem(what: str, resp: dict):
     return None
 
 
+def _hours(seconds: float) -> str:
+    return f"{int(seconds // 3600)} hours" if seconds >= 7200 else f"{max(1, int(seconds // 60))} minutes"
+
+
 def check_status(resp: dict, now: float):
-    """(status document or None, problems, notes) of the public status page."""
+    """(status document or None, problems, notes, soft) of the public status page. `problems` fail a run at once;
+    `soft` are the findings that do not touch the players and fail a run only now and then (alert_due): a list of
+    {"text": what, "since": unix time the alerts are counted from, or None when the status does not say}."""
     problem = _answer_problem("the status page", resp)
     if problem:
-        return None, [problem], []
+        return None, [problem], [], []
     try:
         doc = json.loads(resp["body"].decode("utf-8"))
     except Exception:  # noqa: BLE001
         doc = None
     if not isinstance(doc, dict):
-        return None, ["the status page is not a JSON object"], []
-    problems, notes = [], []
+        return None, ["the status page is not a JSON object"], [], []
+    problems, notes, soft = [], [], []
     beat = parse_time(doc.get("heartbeat"))
     if beat is None:
         problems.append("the status page has no heartbeat")
@@ -138,14 +182,34 @@ def check_status(resp: dict, now: float):
     if not isinstance(jobs, dict):
         problems.append("the status page lists no jobs")
     else:
+        stamps = doc.get("jobs_since") if isinstance(doc.get("jobs_since"), dict) else {}
         for name in sorted(jobs):
-            if jobs[name] not in QUIET_STATES:
-                problems.append(f"job {name} is {jobs[name]!r}")
-            elif jobs[name] == "paused":
-                notes.append(f"job {name} is paused by the guard (by design)")
+            since = parse_time(stamps.get(name))
+            lasting = f" since {stamps[name]}" if since is not None else ""
+            if jobs[name] == "paused":
+                if since is not None and now - since > PAUSED_MAX_S:
+                    soft.append({"text": f"job {name} has been paused by the guard for {_hours(now - since)}{lasting}: "
+                                         f"it has not finished a run in all that time", "since": since + PAUSED_MAX_S})
+                else:
+                    notes.append(f"job {name} is paused by the guard (by design)")
+            elif jobs[name] == "ko" and name not in ALWAYS_LISTED:
+                soft.append({"text": f"job {name} is 'ko'{lasting} (it stays so until its next good run)", "since": since})
+            elif jobs[name] not in QUIET_STATES:
+                problems.append(f"job {name} is {jobs[name]!r}{lasting}")
         problems += [f"job {name} is not in the status (it runs at every tick)" for name in ALWAYS_LISTED if name not in jobs]
         notes.append(f"{sum(v == 'ok' for v in jobs.values())}/{len(jobs)} jobs ok")
-    return doc, problems, notes
+    return doc, problems, notes, soft
+
+
+def alert_due(since, now: float) -> bool:
+    """Does a soft finding fail the run that starts at `now`? In its first hour, and then for one hour every day it
+    lasts (`since`: when it began). Without `since` (a status that does not say): in the first hour of every six,
+    by the clock. Whole hours on purpose: scheduled runs start late or are skipped, and a narrower window could be
+    missed altogether. That is at most four e-mails each time instead of one every 15 minutes."""
+    if since is None:
+        return time.gmtime(now).tm_hour % FALLBACK_EVERY_H == 0
+    elapsed = now - since
+    return elapsed < 0 or elapsed % ALERT_EVERY_S < ALERT_FIRST_S
 
 
 def check_config(resp: dict, status_doc):
@@ -172,13 +236,54 @@ def check_config(resp: dict, status_doc):
                 f"{', '.join(facts['flags_off']) or 'none'}"]
 
 
+def check_apps_address(resp: dict, published: dict, now: float):
+    """(problems, notes) of the address the apps ask for (the app config file with their 5-minute bucket), read as the
+    CDN's cache gives it. `published`: the status page's entry of the file being served. An app that gets nothing
+    usable there behaves as if there were no minimum and no switch (fail-open): the emergency switch would be lost
+    without anyone noticing. An app may still get the previous file for a few minutes after a new one is published."""
+    what = "the app config file at the address the apps ask for"
+    problem = _answer_problem(what, resp)
+    if problem:
+        return [problem + ": the apps get no file and apply no minimum build and no switch"], []
+    body = resp["body"]
+    if not app_config.usable(body):
+        return [f"{what} is not a file an app can use: the apps apply no minimum build and no switch"], []
+    sha = hashlib.sha256(body).hexdigest()[:12]
+    if sha == published["sha12"]:
+        return [], ["the apps are served that same file"]
+    since = parse_time(published.get("since"))
+    if since is not None and now - since <= STALE_GRACE_S:
+        return [], [f"the apps are still served the previous app config file ({sha}): the new one was published "
+                    f"{max(0, round((now - since) / 60))} min ago (allowed: {STALE_GRACE_S // 60})"]
+    lasting = f" published at {published['since']}" if since is not None else ""
+    return [f"the apps are served an older app config file ({sha}) than the one{lasting} ({published['sha12']}): "
+            f"the CDN is holding a copy longer than it may"], []
+
+
+def check_cdn(resp: dict):
+    """(problems, notes) of the CDN's time-to-live for the app config file, from the age of the copy it gives at
+    CANARY_URL. No cached copy there (the first request at that CDN location) says nothing."""
+    age = resp.get("age")
+    if resp.get("status") != 200 or not isinstance(age, int) or isinstance(age, bool) or age <= CDN_MAX_AGE_S:
+        return [], []
+    text = (f"the CDN gave a copy of the app config file that it has held for {_hours(age)}: the server allows "
+            f"{app_config.SERVE_MAX_AGE_S // 60} minutes, so the CDN's cache rule ignores the server's header and a "
+            f"change could reach some players that late")
+    return ([text], []) if CDN_MUST_HONOUR_MAX_AGE else ([], [f"warning: {text}"])
+
+
 def check_once(fetcher, now: float):
-    """(problems, notes) of one look at the two addresses."""
-    status_doc, problems, notes = check_status(fetcher(STATUS_URL, now), now)
+    """(problems, notes, soft) of one look."""
+    status_doc, problems, notes, soft = check_status(fetcher(STATUS_URL, now), now)
     if status_doc is None:
-        return problems, notes          # the server is not answering: the second request would only repeat it
+        return problems, notes, soft    # the server is not answering: the other requests would only repeat it
     more, config_notes = check_config(fetcher(CONFIG_URL, now), status_doc)
-    return problems + more, notes + config_notes
+    problems, notes = problems + more, notes + config_notes
+    if not more:                        # the file is there and is the published one: what do the apps get?
+        for found, said in (check_apps_address(fetcher(app_config.url(now), None), status_doc["app_config"], now),
+                            check_cdn(fetcher(CANARY_URL, None))):
+            problems, notes = problems + found, notes + said
+    return problems, notes, soft
 
 
 # ----------------------------------------------------------------------------------------------- maintenance
@@ -226,13 +331,14 @@ def load_maintenance(path=MAINTENANCE_FILE):
 
 # ----------------------------------------------------------------------------------------------- the probe itself
 def repo_quiet_problem(last_commit_epoch, now: float):
-    """The reminder that this probe is about to be switched off by GitHub, else None. Once a day at most: only in
-    the first quarter of REMINDER_HOUR_UTC."""
+    """The reminder that this probe is about to be switched off by GitHub, else None. Every run that starts in
+    REMINDER_HOUR_UTC (at most four a day): scheduled runs often start 10-20 minutes late or are skipped, and a
+    reminder tied to the first quarter of the hour could be missed on every one of the ten days that are left."""
     if not isinstance(last_commit_epoch, (int, float)) or isinstance(last_commit_epoch, bool):
         return None
     quiet = now - last_commit_epoch
     moment = time.gmtime(now)
-    if quiet <= REPO_QUIET_MAX_S or moment.tm_hour != REMINDER_HOUR_UTC or moment.tm_min >= 15:
+    if quiet <= REPO_QUIET_MAX_S or moment.tm_hour != REMINDER_HOUR_UTC:
         return None
     return (f"this repository has had no commit for {int(quiet // 86400)} days: GitHub switches scheduled workflows "
             f"off after 60 quiet days, and this probe with them. Push any commit (an empty one will do)")
@@ -243,19 +349,29 @@ def run(fetcher=fetch, clock=time.time, sleep=time.sleep, attempts=ATTEMPTS, wai
         maintenance=None, last_commit_epoch=None) -> dict:
     """Look up to `attempts` times, `wait_s` apart; the first clean look wins.
     {"rc": 0 or 1, "ok": bool, "title": text, "silenced": text or None, "problems": [...], "notes": [...],
-    "attempts": n}."""
-    problems, notes, n = [], [], 0
+    "held": [soft findings that did not fail this run], "attempts": n}."""
+    problems, notes, held, n = [], [], [], 0
+    started = clock()
     for n in range(1, attempts + 1):
-        problems, notes = check_once(fetcher, clock())
-        if not problems:
+        problems, notes, soft = check_once(fetcher, clock())
+        due = [f["text"] for f in soft if alert_due(f["since"], started)]
+        held = [f["text"] for f in soft if not alert_due(f["since"], started)]
+        if not problems and not due:
             out(f"ok at attempt {n}/{attempts}: " + "; ".join(notes))
+            for note in notes:
+                if note.startswith("warning: "):
+                    out(f"::warning title={TITLE_CDN}::{note[len('warning: '):]}")
             quiet = repo_quiet_problem(last_commit_epoch, clock())
             if quiet:                      # the data host is fine; the probe is about to stop: say so while it can
                 out(f"::error title={TITLE_QUIET}::{quiet}")
                 return {"rc": 1, "ok": False, "title": TITLE_QUIET, "silenced": None, "problems": [quiet],
-                        "notes": notes, "attempts": n}
-            return {"rc": 0, "ok": True, "title": TITLE_OK, "silenced": None, "problems": [], "notes": notes,
-                    "attempts": n}
+                        "notes": notes, "held": held, "attempts": n}
+            if held:
+                out(f"::warning title={TITLE_HELD}::" + "; ".join(held))
+            return {"rc": 0, "ok": True, "title": TITLE_HELD if held else TITLE_OK, "silenced": None, "problems": [],
+                    "notes": notes, "held": held, "attempts": n}
+        problems = problems + due + held   # an alert goes out anyway: it carries everything that was found
+        held = []
         out(f"attempt {n}/{attempts} failed:")
         for p in problems:
             out(f"  - {p}")
@@ -266,14 +382,18 @@ def run(fetcher=fetch, clock=time.time, sleep=time.sleep, attempts=ATTEMPTS, wai
     title = TITLE_SILENCED if silenced else TITLE_DOWN
     out(f"::{'warning' if silenced else 'error'} title={title}::{text}" + (f" [{silenced}]" if silenced else ""))
     return {"rc": 0 if silenced else 1, "ok": False, "title": title, "silenced": silenced, "problems": problems,
-            "notes": notes, "attempts": n}
+            "notes": notes, "held": held, "attempts": n}
 
 
 def summary_markdown(result: dict) -> str:
     """What the run page shows first (GITHUB_STEP_SUMMARY)."""
     head = f"### {result['title']}\n\n"
     if result["ok"]:
-        return head + "".join(f"- {n}\n" for n in result["notes"])
+        text = head + "".join(f"- {n}\n" for n in result["notes"])
+        if result.get("held"):
+            text += ("\nNot failing this run for these (they alert in their first hour and then one hour a day; README, "
+                     "\"The external probe\"):\n\n" + "".join(f"- {h}\n" for h in result["held"]))
+        return text
     if result["silenced"]:
         head += f"No alert: {result['silenced']}.\n\n"
     return (head + f"After {result['attempts']} look(s):\n\n" + "".join(f"- {p}\n" for p in result["problems"])
@@ -297,7 +417,7 @@ def main(argv=None, **run_kw) -> int:
         text = "test alert asked by hand: this run fails on purpose, whatever the data host is doing"
         run_kw.get("out", print)(f"::error title={TITLE_TEST}::{text}")
         result = {"rc": 1, "ok": False, "title": TITLE_TEST, "silenced": None, "problems": [text] + result["problems"],
-                  "notes": result["notes"], "attempts": result["attempts"]}
+                  "notes": result["notes"], "held": result.get("held") or [], "attempts": result["attempts"]}
     target = os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
         try:

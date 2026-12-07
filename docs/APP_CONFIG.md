@@ -23,20 +23,25 @@ GET https://data.metroline.app/demand/app_config.json?t=<bucket>      bucket = f
 
 * The only query parameter is `t`, the 5-minute bucket. Nothing about the player, the device, the build, the
   platform or the language ever goes into the address or into a header.
-* Why the bucket. The CDN keys its cache on the whole address, query string included. Every 5 minutes is therefore a
-  new cache entry: a change reaches every client within 5 minutes whatever TTL the CDN applies, an address that was
-  never asked before cannot be a cached "not found", and the home server sees at most one request per bucket and CDN
-  location however many players launch the app.
-* The address **without** `?t=` is not part of the contract. The server sends this file like every other file of
-  `/demand/` (`Cache-Control: public, max-age=86400, stale-if-error=604800`, `Content-Type: application/json;
-  charset=utf-8`, `X-Content-Type-Options: nosniff`, a sandboxing `Content-Security-Policy`,
-  `Access-Control-Allow-Origin: *`), so without the bucket a copy can be a day old at the CDN, and a "not found"
-  cached before the first publication can outlive it. To look by hand use a fresh value:
-  `curl -s -A "Mozilla/5.0" "https://data.metroline.app/demand/app_config.json?t=$(date +%s)"`. Nothing has to be
-  purged at the CDN for the apps; purging the bare address (Cloudflare: Caching › Configuration › Custom Purge › URL)
-  only matters to someone who opens it without `?t=`.
-* The name is `/demand/app_config.json` because the file server only serves `/demand/<name>.json`: no change to its
-  configuration was needed.
+* What keeps the file fresh: the header it is served with. The server sends this file, and only this one, with
+  `Cache-Control: public, max-age=300, stale-if-error=86400` (the other files of `/demand/` get one day). A CDN that
+  follows the server's headers therefore never gives out a copy older than 5 minutes, whatever address was asked: a
+  change reaches every client within 5 minutes of its publication.
+* What the bucket is for. The CDN keys its cache on the whole address, query string included, so every 5 minutes the
+  clients move to a new cache entry on their own: a copy made before, a "not found" cached before the first
+  publication, or an entry left by a misconfigured CDN is simply no longer asked for, and the home server sees one
+  request per bucket and CDN location however many players launch the app.
+* What the bucket is **not**: a guarantee. An entry can be created before its 5 minutes begin (a device whose clock
+  runs ahead asks for a bucket of the future; anyone can do the same on purpose) and asked long after (a clock that
+  runs behind). Such an entry lives as long as the CDN keeps it. With a CDN rule that ignores the server's header
+  and keeps every answer for a fixed time, an emergency switch could reach some players that much later (never
+  earlier, and nobody is locked out: it is a delay). So the CDN in front of this file **must follow the server's
+  headers** for `/demand/` — see the README, "The app config file", for how that is checked from outside.
+* The address **without** `?t=` is not part of the contract, but it is served the same way: the same 5-minute
+  header, `Content-Type: application/json; charset=utf-8`, `X-Content-Type-Options: nosniff`, a sandboxing
+  `Content-Security-Policy`, `Access-Control-Allow-Origin: *`. To look by hand past any cache use a fresh value:
+  `curl -s -A "Mozilla/5.0" "https://data.metroline.app/demand/app_config.json?t=$(date +%s)"`.
+* The name is `/demand/app_config.json` because the file server only serves `/demand/<name>.json`.
 
 ## The document (`"schema": 1`)
 
@@ -156,16 +161,27 @@ fresh download or the cached copy; `url`: the address at a given time). A port i
 
 The source of truth is `app_config.json` at the root of this repository. The job `app_config`
 (`fleet/publish_app_config.py`), first in `jobs.json` and due at every tick of the agent, validates it and writes its
-canonical form (known keys only, every top-level switch spelt out, comment keys starting with `_` dropped) into the
+canonical form (known keys only, every top-level switch spelt out, keys starting with `_` dropped) into the
 served folder, atomically, when the served file is missing or different. An invalid source publishes nothing: the
 tests and the deploy check (`agent/ops_agent.py --controllo`) refuse such a commit before it goes live, and if one
 got through the job would report `ko` and leave the served file as it was.
 
+**The one mistake that could lock players out.** Everything a client cannot read fails open, so a broken file can
+only lift restrictions. A *valid* file with a wrong number is different: `min_build` 1200 typed for 12 would put
+every player of that platform behind the update screen, for a build that does not exist (and for up to 7 days on a
+device that stays offline, rule 6). The repository's document therefore carries one more key, never served:
+`_released`, the newest build of each platform that players can install today
+(`{"ios": 14, "android": 14, "web": 31}`; `0` = no released build reads this file yet). A `min_build` above it is
+refused everywhere an invalid file is. It is raised after every release goes live, so forcing an update to a brand
+new build means changing two numbers on purpose. `python3 fleet/publish_app_config.py --check` also says in plain
+words what the file does ("ios: builds below 12 are BLOCKED until they update …").
+
 The public status (`https://data.metroline.app/demand/_ops/status.json`) says which file is published:
-`"app_config": {"schema": 1, "updated": "…", "sha12": "<first 12 hex digits of the SHA-256 of the served bytes>"}`.
-The external probe (`probe/check.py`) downloads the file every 15 minutes, validates it and compares it with that
-hash.
+`"app_config": {"schema": 1, "updated": "…", "sha12": "<first 12 hex digits of the SHA-256 of the served bytes>",
+"since": "<when those bytes were published, UTC>"}`. The external probe (`probe/check.py`) downloads the file every
+15 minutes, validates it and compares it with that hash; it also asks for the file the way the apps do and fails
+when that address gives nothing usable, or still gives an older file more than 10 minutes after `since`.
 
 To change the file — force an update, flip a switch, set a message — see the README, "How to force an update / flip
 a switch". From the deploy to the players: the tick that publishes the file (immediate, see there), at most 5
-minutes of bucket, then each player's next launch.
+minutes at the CDN, then each player's next launch or return to the foreground.

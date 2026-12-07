@@ -1,6 +1,7 @@
 """The app config file (docs/APP_CONFIG.md): the shipped app_config.json, the strict validator and the canonical served
-form (fleet/app_config.py), the client rules against the shared vectors (docs/app_config_vectors.json), the publishing
-job (fleet/publish_app_config.py) and its place in jobs.json. Offline, standard library only."""
+form (fleet/app_config.py), the guard against a minimum build nobody can install (`_released`), the client rules
+against the shared vectors (docs/app_config_vectors.json), the publishing job (fleet/publish_app_config.py) and its
+place in jobs.json. Offline, standard library only."""
 import copy
 import json
 import os
@@ -30,7 +31,8 @@ def shipped():
 
 def good(**top):
     """A valid document that uses every part of the contract."""
-    doc = {"schema": 1, "updated": "2027-01-15T08:30:00Z",
+    doc = {"_released": {"ios": 14, "android": 9, "web": 7},
+           "schema": 1, "updated": "2027-01-15T08:30:00Z",
            "platforms": {"ios": {"min_build": 12, "min_version": "1.2", "store_url": IOS_URL,
                                  "flags": {"rewarded_ads": False}, "message": {"en": "Only on iPhone."}},
                          "android": {"min_build": 0, "min_version": "", "store_url": ANDROID_URL},
@@ -68,9 +70,12 @@ def test_the_shipped_file_is_valid_and_asks_for_nothing():
     assert doc["flags"] == A.FLAG_DEFAULTS and doc["message"] is None
     assert A.summary_of(doc) == {"schema": 1, "updated": doc["updated"], "min_build": {"ios": 0, "android": 0, "web": 0},
                                  "flags_off": [], "message": []}
+    # it says which builds are released, and no minimum is above them
+    assert set(doc[A.RELEASED_KEY]) == set(A.PLATFORMS)
+    assert all(doc["platforms"][name]["min_build"] <= doc[A.RELEASED_KEY][name] for name in A.PLATFORMS)
     # a client that reads it behaves exactly as one that could not read anything
-    body, problems = A.build(doc)
-    assert problems == []
+    body, problems = A.build_source(doc)
+    assert problems == [] and body == A.build(doc)[0]
     for name in A.PLATFORMS:
         nothing, served = A.resolve(None, name, 1, ["it"]), A.resolve(body, name, 1, ["it"])
         assert dict(served, updated=None) == nothing
@@ -112,6 +117,14 @@ def test_a_document_that_uses_everything_is_valid():
     (without(good(), "updated"), "updated"),
     (good(min_build=3), "unknown key 'min_build'"), (good(flag={}), "unknown key 'flag'"),
     (good(_doc=["x"]), "_doc"),
+    (good(_released=[14, 9, 7]), "_released: must be an object"), (good(_released="14"), "_released: must be an object"),
+    (good(_released={"ios": 14, "android": 9}), "_released: web is missing"),
+    (good(_released={"ios": 14, "android": 9, "web": 7, "tvos": 1}), "_released: unknown platform 'tvos'"),
+    (good(_released={"ios": "14", "android": 9, "web": 7}), "_released.ios"),
+    (good(_released={"ios": 14.0, "android": 9, "web": 7}), "_released.ios"),
+    (good(_released={"ios": True, "android": 9, "web": 7}), "_released.ios"),
+    (good(_released={"ios": -1, "android": 9, "web": 7}), "_released.ios"),
+    (good(_released={"ios": 14, "android": 9, "web": 2_000_000_001}), "_released.web"),
     (good(platforms=[]), "platforms: must be an object"), (without(good(), "platforms"), "platforms"),
     (without(good(), "platforms", "web"), "platforms: web is missing"),
     (dict(good(), platforms=dict(good()["platforms"], visionos={"min_build": 0, "min_version": "", "store_url": None})),
@@ -156,6 +169,65 @@ def test_validate_refuses(bad, needle):
     assert problems and any(needle in p for p in problems), problems
 
 
+# ------------------------------------------------------------------------------------------------ released builds
+def test_a_minimum_build_above_the_newest_released_one_is_refused():
+    """The one mistake in this file that locks players out: 1200 typed for 12 would tell every iPhone to update to a
+    build that does not exist, behind a screen that cannot be dismissed (and for up to 7 days on a phone that is
+    offline). The repository's document says which build is really in the store, so the number has to be wrong twice."""
+    assert A.RELEASED_KEY == "_released" and A.RELEASED_KEY not in A.TOP_KEYS
+    assert A.validate(with_platform(min_build=14)) == []                       # the newest released build itself: fine
+    for name, build, newest in (("ios", 15, 14), ("ios", 1200, 14), ("android", 10, 9), ("web", 8, 7)):
+        doc = with_platform(name, min_build=build, min_version="9.9", store_url=A.STORE_URL_PREFIXES[name][0] + "x")
+        problems = A.validate(doc)
+        assert problems == [f"platforms.{name}.min_build: {build} is above the newest released build "
+                            f"(_released.{name} = {newest}): every player on {name} would be told to update to a build "
+                            f"that does not exist. If build {build} really is in the store, raise _released.{name} as well"]
+        assert A.build_source(doc) == (None, problems) and A.build(doc) == (None, problems)
+        doc["_released"][name] = build                                         # typed twice: accepted
+        assert A.validate(doc) == [] and A.build_source(doc)[1] == []
+    # a malformed min_build is reported once, as what it is
+    assert len(A.validate(with_platform(min_build=2_000_000_001))) == 1
+    assert len(A.validate(with_platform(min_build="1200"))) == 1
+
+
+def test_the_repository_document_must_say_which_builds_are_released():
+    """build_source is what the job, its --check and the deploy check use. The served file and the vectors never
+    carry `_released` (comment keys are not served), so build() and validate() do not ask for it."""
+    doc = without(good(), "_released")
+    assert A.validate(doc) == [] and A.build(doc)[1] == []
+    body, problems = A.build_source(doc)
+    assert body is None and len(problems) == 1 and problems[0].startswith("_released is missing")
+    assert '{"ios": 0, "android": 0, "web": 0}' in problems[0]
+    assert A.build_source(good()) == A.build(good()) and A.build_source(good())[1] == []
+    assert b"_released" not in A.build_source(good())[0] and "_released" not in A.served_doc(good())
+    assert A.build_source([]) == (None, ["must be a JSON object"])
+
+
+def test_effects_say_in_plain_words_who_is_blocked_and_what_is_off():
+    assert A.effects(shipped()) == [
+        "ios: no minimum build, nobody is asked to update (newest released build: 0)",
+        "android: no minimum build, nobody is asked to update (newest released build: 0)",
+        "web: no minimum build, nobody is asked to update (newest released build: 0)",
+        "switches: every one at its default (nothing is off)",
+        "message: none"]
+    assert A.effects(good()) == [
+        f'ios: builds below 12 are BLOCKED until they update, shown to the player as "1.2" (newest released build: 14; '
+        f"update link: {IOS_URL})",
+        "ios: switched OFF: cost_engine, rewarded_ads",
+        "android: no minimum build, nobody is asked to update (newest released build: 9)",
+        "android: switched OFF: cost_engine",
+        "web: no minimum build, nobody is asked to update (newest released build: 7)",
+        "web: switched OFF: cost_engine",
+        "message: shown in en, it (own message on ios)"]
+    # the master switch takes the two finer ones with it, and a platform's own value wins
+    doc = good(flags={"pro_engines": False})
+    doc["platforms"]["web"]["flags"] = {"pro_engines": True, "store": False}
+    lines = A.effects(doc)
+    assert "ios: switched OFF: pro_engines, ridership_model, cost_engine, rewarded_ads" in lines
+    assert "web: switched OFF: store" in lines
+    assert A.effects(without(good(), "_released"))[0].endswith("(newest released build: not stated; update link: " + IOS_URL + ")")
+
+
 def test_a_message_may_hold_a_line_break_and_other_scripts():
     assert A.validate(good(message={"en": "Line one.\nLine two.", "zh-Hant": "今晚維護。", "sr-Latn-RS": "Zdravo."})) == []
 
@@ -186,6 +258,7 @@ def test_served_form_is_canonical_explicit_and_carries_no_comment():
                                           "flags": {"rewarded_ads": False}, "message": {"en": "Only on iPhone."}}
     assert served["platforms"]["android"] == {"min_build": 0, "min_version": "", "store_url": ANDROID_URL, "flags": {}}
     assert list(served["message"]) == ["en", "it"]
+    assert "_released" not in served                                             # only in the repository
     # the served file is itself a valid document and publishing it again changes nothing
     assert A.validate(served) == [] and A.build(served)[0] == body
     # the same source always gives the same bytes, whatever the order it was typed in
@@ -312,10 +385,23 @@ def test_job_publishes_once_and_then_leaves_the_file_alone(host):
     assert summary["action"] == "published" and summary["bytes"] == len(body) and summary["schema"] == 1
     assert re.fullmatch(r"[0-9a-f]{12}", summary["sha12"]) and summary["flags_off"] == []
     assert stat.S_IMODE(host.summary.stat().st_mode) == 0o600
+    # `since`: when these bytes were published (the probe allows the apps the previous file for a few minutes after it)
+    assert summary["since"] == summary["checked"] and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", summary["since"])
     before = host.served.stat().st_mtime_ns
+    aged = dict(summary, since="2026-12-07T00:53:50Z")
+    host.summary.write_text(json.dumps(aged))
     r = host()
     assert r.returncode == 0 and "app_config.json unchanged" in r.stdout
-    assert host.served.stat().st_mtime_ns == before and json.loads(host.summary.read_text())["action"] == "unchanged"
+    again = json.loads(host.summary.read_text())
+    assert host.served.stat().st_mtime_ns == before and again["action"] == "unchanged"
+    assert again["since"] == "2026-12-07T00:53:50Z" and again["checked"] > again["since"]      # unchanged bytes keep their time
+    # a summary from before the field existed, one for other bytes, a time that is not one or is in the future: now
+    for odd in (without(aged, "since"), dict(aged, sha12="0123456789ab"), dict(aged, since="yesterday"),
+                dict(aged, since="2999-01-01T00:00:00Z"), [], "x"):
+        host.summary.write_text(json.dumps(odd))
+        assert host().returncode == 0
+        again = json.loads(host.summary.read_text())
+        assert again["since"] == again["checked"], odd
 
 
 def test_job_replaces_the_file_when_the_source_changes(host):
@@ -328,10 +414,13 @@ def test_job_replaces_the_file_when_the_source_changes(host):
     assert host.served.read_bytes() == A.build(good())[0]
     summary = json.loads(host.summary.read_text())
     assert summary["action"] == "replaced" and summary["min_build"]["ios"] == 12 and summary["message"] == ["en", "it"]
+    assert summary["since"] == summary["checked"]                                # new bytes: published now
 
 
 @pytest.mark.parametrize("text", ['{"schema": 1', json.dumps(good(schema=2)), json.dumps(with_platform(min_buid=1)),
-                                  '{"schema": 1, "schema": 1}'])
+                                  '{"schema": 1, "schema": 1}',
+                                  json.dumps(with_platform(min_build=1200)),          # a build nobody can install
+                                  json.dumps(without(good(), "_released"))])          # …or no word on what is released
 def test_job_publishes_nothing_from_an_invalid_source(host, text):
     assert host().returncode == 0
     served = host.served.read_bytes()
@@ -352,6 +441,17 @@ def test_check_mode_writes_nothing(host):
     r = host("--check")
     assert r.returncode == 0 and r.stdout.encode() == A.build(shipped())[0]
     assert not host.served.exists() and not host.summary.exists()
+    # in plain words, apart from the file itself: who must update and what is off
+    assert r.stderr.splitlines()[1:] == ["What this file does to the players once it is deployed:"] + [
+        f"  {line}" for line in A.effects(shipped())]
+    src = host.tmp / "forced.json"
+    src.write_text(json.dumps(good()))
+    r = host("--check", "--source", str(src))
+    assert r.returncode == 0 and "  ios: builds below 12 are BLOCKED until they update" in r.stderr
+    assert "BLOCKED" not in r.stdout and not host.served.exists()
+    src.write_text(json.dumps(with_platform(min_build=1200)))
+    r = host("--check", "--source", str(src))
+    assert r.returncode == 1 and "1200 is above the newest released build (_released.ios = 14)" in r.stdout
     src = host.tmp / "bad.json"
     src.write_text("[]")
     assert host("--check", "--source", str(src)).returncode == 1 and not host.summary.exists()
@@ -374,8 +474,17 @@ def test_the_contract_document_names_everything_the_code_knows():
     for name in list(A.FLAG_DEFAULTS) + list(A.PLATFORMS) + list(A.PLATFORM_KEYS) + list(A.TOP_KEYS):
         assert f"`{name}`" in text, name
     for needle in (A.PUBLIC_URL, '"schema": 1', "fail-open", "?t=", str(A.MAX_BYTES), "7 days", "app_config_vectors.json",
+                   A.SERVE_CACHE_CONTROL, f"`{A.RELEASED_KEY}`",
                    *(p for prefixes in A.STORE_URL_PREFIXES.values() for p in prefixes)):
         assert needle in text, needle
+    # the freshness is promised by the header the file is served with, never by "whatever the CDN does"
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+        readme = f.read()
+    for doc in (text, readme):
+        flat = " ".join(doc.split())
+        assert "whatever TTL the CDN applies" not in flat and "whatever the CDN caches" not in flat
+        assert A.SERVE_CACHE_CONTROL in flat
+    assert A.SERVE_MAX_AGE_S == A.BUCKET_S == 300 and f"max-age={A.SERVE_MAX_AGE_S}" in A.SERVE_CACHE_CONTROL
     # the example in the document is the file as shipped
     block = re.search(r"```json\n(\{.*?\n\})\n```", text, re.S)
     assert block and json.loads(block.group(1)) == A.served_doc(shipped())

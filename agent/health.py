@@ -3,17 +3,22 @@
 
 Checks Caddy on 127.0.0.1:8095 the way the CDN sees it: a served file answers 200 with the one-day Cache-Control,
 a missing file 404 with no-store, the status file no-store, the app config file (job `app_config`, which runs before
-this one) 200 as cacheable JSON with nosniff; then counts the served files. Writes <state>/health.json
+this one) 200 as JSON with nosniff and with its own 5-minute Cache-Control (fleet/app_config.py SERVE_CACHE_CONTROL:
+that header, not the query string the apps add, is what bounds how late a change can reach them); then counts the
+served files. Writes <state>/health.json
 (PRIVATE: it also holds the free disk; the public status only takes the file counts from it) and prints it.
 Exit 1 when Caddy does not answer or answers with the wrong cache headers. Paths: fleet/mtl_paths.py.
 
 The header checks match the Caddyfile of the server kit (OT-38). A host still running the October 2026 Caddyfile
 (`Cache-Control: public, max-age=86400` on every answer, 404s and `_ops/status.json` included, no nosniff) fails
 three of them, so this job reports ko there until that host serves the kit's Caddyfile: a configuration finding,
-not a fault of this script. Before the data is seeded, cities.json answers 404 and the job is ko as well.
+not a fault of this script. Likewise a host whose Caddyfile still sends the app config file with the one-day header
+of the other files (the kit's Caddyfile before 7 December 2026). Before the data is seeded, cities.json answers 404
+and the job is ko as well.
 """
 import json
 import os
+import re
 import shutil
 import sys
 import urllib.error
@@ -22,12 +27,14 @@ from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "fleet"))
+import app_config  # noqa: E402
 import mtl_paths  # noqa: E402
 
 PATHS = mtl_paths.resolve()
 DATA, STATE = PATHS["data"], PATHS["state"]
 CADDY = os.environ.get("METROLINE_CADDY_URL", "http://127.0.0.1:8095").rstrip("/")
 CACHE_200 = "max-age=86400"
+CACHE_APP_CONFIG = app_config.SERVE_CACHE_CONTROL
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -71,14 +78,17 @@ def check_headers():
     st, h = fetch("/demand/_ops/status.json")
     if st is not None and not isinstance(h, str) and "no-store" not in (h.get("Cache-Control") or ""):
         problems.append(f"_ops/status.json without no-store (Cache-Control: {h.get('Cache-Control')})")
-    # The file the apps read at launch (docs/APP_CONFIG.md). Its max-age is not pinned here: clients ask for a
-    # 5-minute bucket in the query string, so the freshness does not depend on this header.
+    # The file the apps read at launch (docs/APP_CONFIG.md). Its Cache-Control is pinned: the 5 minutes are what
+    # bounds how old a copy of it the CDN may serve (the bucket in the query string alone does not: a bucket can be
+    # asked before it begins). With the one-day header of the other files an emergency switch could arrive a day late.
     st, h = fetch("/demand/app_config.json")
     if st != 200:
         problems.append(f"app_config.json answered {st} instead of 200 (the job app_config publishes it)")
     else:
-        if "max-age=" not in (h.get("Cache-Control") or ""):
-            problems.append(f"app_config.json 200 without max-age (Cache-Control: {h.get('Cache-Control')})")
+        sent = [part.strip().lower() for part in re.split(r",", h.get("Cache-Control") or "") if part.strip()]
+        if sorted(sent) != sorted(part.strip() for part in CACHE_APP_CONFIG.split(",")):
+            problems.append(f"app_config.json 200 without '{CACHE_APP_CONFIG}' (Cache-Control: {h.get('Cache-Control')}): "
+                            f"the file server still has a Caddyfile from before the 5-minute header")
         if "json" not in (h.get("Content-Type") or "").lower():
             problems.append(f"app_config.json is not served as JSON (Content-Type: {h.get('Content-Type')})")
         if (h.get("X-Content-Type-Options") or "").lower() != "nosniff":

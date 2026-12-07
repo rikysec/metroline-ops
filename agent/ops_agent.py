@@ -17,8 +17,9 @@ repository runs nothing until it is deployed. Each tick:
   3. Publishes two status files:
         <data>/_ops/status.json        PUBLIC, served as /demand/_ops/status.json (no-store): tick and heartbeat
                                         times, counts of baked/served cities and of the cities whose layer sources
-                                        are covered, ok/ko/paused per job, the app config file being served
-                                        (schema, date, hash). Nothing about the machine.
+                                        are covered, ok/ko/paused per job and since when a job is not ok, the app
+                                        config file being served (schema, date, hash, since when). Nothing about
+                                        the machine.
         <state>/private_status.json    PRIVATE (read over ssh): deployed commit, launch, machine, guard decisions,
                                         jobs, commands, errors, fleet summaries, health.
      Logs (agent.log, job_<id>.log) stay in <state>; none is served.
@@ -383,17 +384,41 @@ def _count(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+
+def public_job_state(js):
+    """`ok`, `ko` or `paused` for the public status, None for a job that has not finished a run yet. `ok`: the last
+    run ended with 0; `paused`: the guard's sentinel stopped it (by design: the other service comes first; the job
+    resumes at its next run); `ko` otherwise."""
+    if not isinstance(js, dict) or not isinstance(js.get("last_rc"), int) or isinstance(js.get("last_rc"), bool):
+        return None
+    return "ok" if js["last_rc"] == 0 else "paused" if js.get("last_stop") == "guard" else "ko"
+
+
+def note_public_state(js: dict, now: str) -> None:
+    """Remember since when the job is in its public state. The probe needs it: a job stays `ko` until its next good
+    run, which for a daily job is a day later, and `paused` can last as long as the guard keeps stopping it."""
+    state = public_job_state(js)
+    if state is not None and js.get("public_state") != state:
+        js["public_state"], js["public_since"] = state, now
+
+
 def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, layer_summary=None,
                heritage_summary=None, app_summary=None) -> dict:
     """The PUBLIC status: times, counts and ok/ko — built from a whitelist, so nothing else can leak into it.
-    A job is `ok` when its last run ended with 0, `paused` when the guard's sentinel stopped it (by design: the
-    other service comes first; the job resumes at its next run) and `ko` otherwise. `app_config` appears when the
-    last run of the app config job left the file in place: its schema, date and the first 12 hex digits of its
-    SHA-256, so that anyone outside can tell whether the CDN serves that very file."""
-    jobs = {}
+    A job is `ok`, `paused` or `ko` (public_job_state); `jobs_since` says, for the jobs that are not ok, since when
+    (the run that put them in that state). `app_config` appears when the last run of the app config job left the file
+    in place: its schema, date, the first 12 hex digits of its SHA-256 and the time those bytes were published, so
+    that anyone outside can tell whether the CDN serves that very file."""
+    jobs, since = {}, {}
     for jid, js in (jobs_state or {}).items():
-        if isinstance(js, dict) and isinstance(js.get("last_rc"), int) and re.fullmatch(r"[a-z0-9_]{1,40}", str(jid)):
-            jobs[str(jid)] = "ok" if js["last_rc"] == 0 else "paused" if js.get("last_stop") == "guard" else "ko"
+        state = public_job_state(js)
+        if state is not None and re.fullmatch(r"[a-z0-9_]{1,40}", str(jid)):
+            jobs[str(jid)] = state
+            stamp = js.get("public_since")
+            if state != "ok" and js.get("public_state") == state and isinstance(stamp, str) and _STAMP.fullmatch(stamp):
+                since[str(jid)] = stamp
     cities = {}
     for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary), ("heritage_fleet", heritage_summary)):
         if isinstance(s, dict) and isinstance(s.get("baked"), int) and isinstance(s.get("total"), int):
@@ -410,11 +435,15 @@ def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, l
         if served:
             cities["served"] = served
     doc = {"schema": PUBLIC_SCHEMA, "tick": tick, "heartbeat": heartbeat, "cities": cities, "jobs": jobs}
+    if since:
+        doc["jobs_since"] = since
     if isinstance(app_summary, dict) and app_summary.get("action") in ("unchanged", "published", "replaced"):
         schema, updated, sha = app_summary.get("schema"), app_summary.get("updated"), app_summary.get("sha12")
         if _count(schema) and isinstance(updated, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?", updated) \
                 and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{12}", sha):
             doc["app_config"] = {"schema": schema, "updated": updated, "sha12": sha}
+            if isinstance(app_summary.get("since"), str) and _STAMP.fullmatch(app_summary["since"]):
+                doc["app_config"]["since"] = app_summary["since"]
     return doc
 
 
@@ -553,6 +582,7 @@ def run_jobs(state: dict, jobs_cfg, status: Status, deadline: float, grd: Guard)
             else:
                 js["status"] = "ok" if rc == 0 else f"failed (rc {rc})"
                 js.pop("last_stop", None)
+            note_public_state(js, now_iso())
             if sentinel is not None:
                 js["sentinel_checks"] = sentinel.checks
                 grd.save()   # the sentinel's samples serve the next gate's pageout rate
@@ -678,13 +708,14 @@ def validate_jobs(cfg, repo=None) -> list:
 
 def app_config_problems(repo=None) -> list:
     """Problems of this copy's app_config.json (fleet/app_config.py): an invalid one must not go live, because the
-    job would then publish nothing and the apps would keep reading the previous file. Imported here, not at the top:
-    whatever happens to that module, a tick still runs."""
+    job would then publish nothing and the apps would keep reading the previous file. Invalid includes a minimum
+    build above the newest released one (build_source). Imported here, not at the top: whatever happens to that
+    module, a tick still runs."""
     try:
         import app_config
         doc, problems = app_config.load(os.path.join(repo or REPO, "app_config.json"))
         if not problems:
-            _, problems = app_config.build(doc)
+            _, problems = app_config.build_source(doc)
         return [f"app_config.json: {p}" for p in problems]
     except Exception as e:  # noqa: BLE001
         return [f"app_config.json: not checked ({e!r})"]

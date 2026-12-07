@@ -9,13 +9,17 @@ standard library only: it runs at every tick, so a deploy of this repository is 
 
 An invalid source publishes nothing: the file already served stays, the job exits 1 (`ko` in the public status)
 and the summary says why. The deploy refuses such a commit before it goes live (tests, then ops_agent.py --controllo),
-so this is the last line of defence, not the first.
+so this is the last line of defence, not the first. "Invalid" includes a minimum build above the newest released one
+(`_released` in the source, fleet/app_config.py build_source): the one mistake that would lock every player out.
 
-Writes <state>/app_config_summary.json (the agent copies schema, updated and the first 12 hex digits of the served
-file's SHA-256 into the public status: the probe compares them with what the CDN serves).
+Writes <state>/app_config_summary.json (the agent copies schema, updated, the first 12 hex digits of the served
+file's SHA-256 and `since`, the time those bytes were published, into the public status: the probe compares them
+with what the CDN serves, and after `since` plus a few minutes also with what the apps are served).
 
     python3 fleet/publish_app_config.py            publish when missing or different
-    python3 fleet/publish_app_config.py --check    validate and print what would be served; writes nothing
+    python3 fleet/publish_app_config.py --check    validate; print what would be served (standard output) and, in
+                                                   plain words, what it does to the players (standard error: who is
+                                                   BLOCKED until they update, what is switched off); writes nothing
 
 Paths: fleet/mtl_paths.py.
 """
@@ -23,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -49,6 +54,24 @@ def write_atomic(path: str, raw: bytes, mode: int) -> None:
     os.replace(tmp, path)
 
 
+def published_since(previous, sha12: str, action: str, now: str) -> str:
+    """When the bytes being served were published: now if this run wrote them, else the time the previous summary
+    gives for the same bytes, else now (a summary written before this field existed)."""
+    if action == "unchanged" and isinstance(previous, dict) and previous.get("sha12") == sha12:
+        since = previous.get("since")
+        if isinstance(since, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", since) and since <= now:
+            return since
+    return now
+
+
+def read_summary(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--source", default=SOURCE, help="the document to publish (default: the repository's app_config.json)")
@@ -62,7 +85,7 @@ def main(argv=None) -> int:
     doc, problems = app_config.load(args.source)
     body = None
     if not problems:
-        body, problems = app_config.build(doc)
+        body, problems = app_config.build_source(doc)
     if problems:
         for p in problems:
             print(f"app_config.json INVALID: {p}")
@@ -74,6 +97,10 @@ def main(argv=None) -> int:
 
     if args.check:
         sys.stdout.write(body.decode("utf-8"))
+        sys.stdout.flush()
+        print("\nWhat this file does to the players once it is deployed:", file=sys.stderr)
+        for line in app_config.effects(doc):
+            print(f"  {line}", file=sys.stderr)
         return 0
     try:
         with open(dest, "rb") as f:
@@ -85,7 +112,9 @@ def main(argv=None) -> int:
     else:
         write_atomic(dest, body, 0o644)
         action = "published" if current is None else "replaced"
-    summary.update({"action": action, "bytes": len(body), "sha12": hashlib.sha256(body).hexdigest()[:12]})
+    sha12 = hashlib.sha256(body).hexdigest()[:12]
+    summary.update({"action": action, "bytes": len(body), "sha12": sha12,
+                    "since": published_since(read_summary(summary_path), sha12, action, summary["checked"])})
     summary.update(app_config.summary_of(doc))
     write_atomic(summary_path, (json.dumps(summary, indent=2, ensure_ascii=False) + "\n").encode(), 0o600)
     builds = " ".join(f"{name} {n}" for name, n in summary["min_build"].items())
