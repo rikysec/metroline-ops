@@ -42,16 +42,16 @@ def status(age_s=120, jobs=None, app=True, **extra):
     return doc
 
 
-def ok(body, age=None):
+def ok(body, age=None, max_age=None):
     return {"status": 200, "body": body if isinstance(body, bytes) else json.dumps(body).encode(), "error": None,
-            "age": age}
+            "age": age, "max_age": max_age}
 
 
 def answer(code):
-    return {"status": code, "body": b"", "error": None, "age": None}
+    return {"status": code, "body": b"", "error": None, "age": None, "max_age": None}
 
 
-DOWN = {"status": None, "body": b"", "error": "URLError: timed out", "age": None}
+DOWN = {"status": None, "body": b"", "error": "URLError: timed out", "age": None, "max_age": None}
 
 
 class Host:
@@ -346,12 +346,35 @@ def test_the_age_of_a_cached_copy_shows_a_cdn_that_ignores_the_five_minutes(monk
     text = ("the CDN gave a copy of the app config file that it has held for 5 hours: the server allows 5 minutes, so "
             "the CDN's cache rule ignores the server's header and a change could reach some players that late")
     assert result["rc"] == 0 and f"warning: {text}" in result["notes"]       # a warning until the switch is on
-    assert f"::warning title=The CDN keeps the app config file too long::{text}" in host.lines
+    assert f"::warning title=The CDN does not follow the server's five minutes for the app config file::{text}" \
+        in host.lines
     assert P.check_cdn(ok(CONFIG, age=601)) == ([], ["warning: " + text.replace("5 hours", "10 minutes")])
     for nothing in (answer(404), DOWN, ok(CONFIG, age=True), ok(CONFIG, age="900")):
         assert P.check_cdn(nothing) == ([], [])
     monkeypatch.setattr(P, "CDN_MUST_HONOUR_MAX_AGE", True)                   # once the CDN rule is in place: an alert
     result = Host((ok(status()), ok(CONFIG), ok(CONFIG), ok(CONFIG, age=5 * 3600))).run()
+    assert result["rc"] == 1 and result["problems"] == [text]
+
+
+def test_a_cdn_that_rewrites_the_five_minute_header_is_seen_at_once(monkeypatch):
+    """Asked past the cache, the file comes with the server's own header unless the CDN rewrote it: no cached copy
+    is needed to see that the CDN's rule for this file does not follow the server."""
+    for told in (None, 0, 60, A.SERVE_MAX_AGE_S):                             # the server's five minutes, or less
+        result = Host((ok(status()), ok(CONFIG, max_age=told))).run()
+        assert result["rc"] == 0 and not any("CDN" in n for n in result["notes"]), told
+    host = Host((ok(status()), ok(CONFIG, max_age=14400)))
+    result = host.run()
+    text = ("the CDN hands the app config file to the clients with max-age=14400 (4 hours): the server says 5 "
+            "minutes, so the CDN's rule for this file rewrites the server's header")
+    assert result["rc"] == 0 and f"warning: {text}" in result["notes"]
+    assert any(ln.startswith("::warning title=The CDN does not follow") and ln.endswith(text) for ln in host.lines)
+    # both signs at once: two warnings; nothing from an answer that is not the file
+    both = P.check_cdn(ok(CONFIG, age=7200), ok(CONFIG, max_age=14400))
+    assert both[0] == [] and len(both[1]) == 2 and both[1][0] == f"warning: {text}"
+    for nothing in (answer(404), DOWN, ok(CONFIG, max_age=True), ok(CONFIG, max_age="14400"), None):
+        assert P.check_cdn(ok(CONFIG), nothing) == ([], [])
+    monkeypatch.setattr(P, "CDN_MUST_HONOUR_MAX_AGE", True)
+    result = Host((ok(status()), ok(CONFIG, max_age=14400))).run()
     assert result["rc"] == 1 and result["problems"] == [text]
 
 
@@ -496,6 +519,8 @@ class _Server(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             if path != "/ok":
                 self.send_header("Age", "4321" if path == "/cached" else "-5")
+                self.send_header("Cache-Control", "public, max-age=14400, stale-if-error=86400" if path == "/cached"
+                                 else "no-store, s-maxage=900")
             self.end_headers()
             self.wfile.write(body)
         elif path == "/moved":
@@ -523,15 +548,19 @@ def test_fetch_asks_past_the_cache_as_a_browser_and_follows_nothing(monkeypatch)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
     try:
-        assert P.fetch(base + "/ok", 1800000000.9) == {"status": 200, "body": b'{"fine": true}', "error": None, "age": None}
+        assert P.fetch(base + "/ok", 1800000000.9) == {"status": 200, "body": b'{"fine": true}', "error": None,
+                                                       "age": None, "max_age": None}
         path, agent, cookie = _Server.seen[-1]
         assert path == "/ok?t=1800000000" and agent == P.USER_AGENT and cookie is None
         assert P.fetch(base + "/moved", NOW)["status"] == 302 and len(_Server.seen) == 2      # the redirect is not followed
-        assert P.fetch(base + "/gone", NOW) == {"status": 530, "body": b"", "error": None, "age": None}
-        # without a time the address is asked exactly as it is, and the age of the CDN's copy is read
-        assert P.fetch(base + "/cached?t=6000000", None) == {"status": 200, "body": b'{"fine": true}', "error": None, "age": 4321}
+        assert P.fetch(base + "/gone", NOW) == {"status": 530, "body": b"", "error": None, "age": None, "max_age": None}
+        # without a time the address is asked exactly as it is; the age of the CDN's copy and the time a client is
+        # told it may keep the answer are read
+        assert P.fetch(base + "/cached?t=6000000", None) == {"status": 200, "body": b'{"fine": true}', "error": None,
+                                                             "age": 4321, "max_age": 14400}
         assert _Server.seen[-1][0] == "/cached?t=6000000"
-        assert P.fetch(base + "/odd-age", None)["age"] is None
+        odd = P.fetch(base + "/odd-age", None)
+        assert odd["age"] is None and odd["max_age"] is None                 # "s-maxage" is not "max-age"
         assert len(P.fetch(base + "/huge", NOW)["body"]) == P.MAX_BODY + 1                       # read is bounded
     finally:
         srv.shutdown()

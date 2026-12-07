@@ -147,15 +147,18 @@ in code are `fleet/app_config.py`.
   cached "not found" behind and spares the home server, but it is not the guarantee, because a bucket can be asked
   before it begins (a device whose clock runs ahead, or anyone on purpose) and the entry then lives as long as the
   CDN keeps it. **The guarantee needs the CDN's cache rule for `/demand/` to follow the server's headers** (Edge
-  TTL "use cache-control header if present", not a fixed time). On 7 December 2026 the rule in place was still a
-  fixed one: until it is changed, a change can reach some players as late as that fixed time. How to tell, from
-  anywhere:
+  TTL "use cache-control header if present", not a fixed time; browser TTL "respect origin"). On 7 December 2026
+  the rule in place did not: seen from outside, the file came with `max-age=14400` in place of the server's 300,
+  and a copy first asked for after the server's header had changed was still given out, as a `HIT`, almost 9
+  minutes later. Until that rule is changed, a change can reach some players as late as the time the CDN has fixed.
+  How to tell, from anywhere:
   ```
   u="https://data.metroline.app/demand/app_config.json?t=$(date +%s)"   # an address never asked before
   curl -s -o /dev/null -A "Mozilla/5.0" "$u"; sleep 660                 # 11 minutes
-  curl -sI -A "Mozilla/5.0" "$u" | grep -i -e '^age' -e '^cf-cache-status'
+  curl -sI -A "Mozilla/5.0" "$u" | grep -i -e '^age' -e '^cf-cache-status' -e '^cache-control'
   ```
-  A CDN that follows the header answers `EXPIRED`, `REVALIDATED` or `MISS`, never `HIT` with an `age` above 300.
+  A CDN that follows the header answers `max-age=300` and `EXPIRED`, `REVALIDATED` or `MISS`, never `HIT` with an
+  `age` above 300.
   (A new address each time: a copy made before the CDN rule was changed keeps the lifetime it was given then.)
   The external probe looks at the same thing at every run (below) and, once `CDN_MUST_HONOUR_MAX_AGE` in
   `probe/check.py` is switched to `True`, fails when the CDN keeps a copy too long. By hand always add
@@ -234,13 +237,19 @@ one hour every further day they last: at most four e-mails each time. Every othe
 with something to look at (no alert at this run)" and lists them in its summary. `paused` for less than 48 hours is
 by design (the guard stopped the job to protect the other service) and is only noted.
 
-**The CDN's time-to-live.** At every run the probe also asks for the app config file at one fixed address that
-nobody else asks for (`?t=0`): only the CDN's own time-to-live renews that copy, so its `Age` shows how long the CDN
-keeps this file. More than 10 minutes means the CDN's cache rule ignores the 5 minutes the server asks for ("The
-app config file", Freshness). Today that is a warning in the run summary; set `CDN_MUST_HONOUR_MAX_AGE = True` in
-`probe/check.py` once the CDN rule follows the server's headers **and** the copies made under the old rule are gone
-(a day later, or after purging that address at the CDN): from then on it fails the run. The CDN caches per location
-and the runners move around, so this looks at one location at a time: over a day it sees several.
+**The CDN and the five minutes.** At every run the probe also looks at what the CDN does with the 5 minutes the
+server asks for, in two ways:
+
+* the header: asked past the cache, the file arrives with the server's own `Cache-Control` unless the CDN rewrote
+  it. A `max-age` above 300 means that the CDN's rule for this file sets a time of its own;
+* the age: the probe asks for the file at one fixed address that nobody else asks for (`?t=0`), so only the CDN's
+  own time-to-live renews that copy and its `Age` shows how long the CDN keeps this file. More than 10 minutes means
+  the CDN's cache rule ignores the 5 minutes ("The app config file", Freshness). The CDN caches per location and the
+  runners move around, so this looks at one location at a time: over a day it sees several.
+
+Today either one is a warning in the run summary. Set `CDN_MUST_HONOUR_MAX_AGE = True` in `probe/check.py` once the
+CDN rule follows the server's headers **and** the copies made under the old rule are gone (a day later, or after
+purging that address at the CDN): from then on they fail the run.
 
 No secret and no third-party service are involved. The workflow has no permissions (`permissions: {}`), uses no
 action (it fetches this public repository with plain `git`), and the script reads nothing but those two addresses.
@@ -590,8 +599,9 @@ replaces on change, publishes nothing from an invalid source), its place in `job
 stays down (five looks, then the failure), every condition that fails a run and the ones that do not (`paused`, a
 heavy job not listed yet), the findings that alert only in their first hour and then one hour a day (a daily job
 that is `ko`, a job paused for more than 48 hours; without a time in the status, the first hour of every six), the
-address the apps ask for (nothing usable, an older file after the 10 minutes it is allowed), the CDN's
-time-to-live from the age of a cached copy (a warning, a failure once switched on), the 30-minute heartbeat limit,
+address the apps ask for (nothing usable, an older file after the 10 minutes it is allowed), a CDN that
+rewrites the five-minute header or keeps a copy longer (a warning, a failure once switched on), the 30-minute
+heartbeat limit,
 maintenance windows (open, over, not yet, longer than 7 days, malformed: only an open valid one silences), the
 reminder about a quiet repository (every run of its hour), the test alert, the run summary, the HTTP client against
 a local server (fresh query string or the exact address, the `Age` header, browser User-Agent, no redirect

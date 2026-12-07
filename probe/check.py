@@ -23,9 +23,10 @@ guard stopped the job to protect the other service on that machine.)
 
 The status page and the app config file are asked with a fresh query string, so the answer comes from the server and
 not from the CDN's cache; the apps' address and one fixed address (`?t=0`, which nobody else asks) are asked as they
-are, to see what the CDN's cache gives: a copy older than the 5 minutes the server allows means the CDN ignores that
-header, and a change could then reach some players late (a warning in the summary until CDN_MUST_HONOUR_MAX_AGE is
-switched on, a failure after). All with a browser User-Agent (the CDN refuses the default one of HTTP libraries).
+are, to see what the CDN's cache gives: a copy older than the 5 minutes the server allows, or a file handed out with
+a longer max-age than the server's, means the CDN does not follow that header, and a change could then reach some
+players late (a warning in the summary until CDN_MUST_HONOUR_MAX_AGE is switched on, a failure after). All with a
+browser User-Agent (the CDN refuses the default one of HTTP libraries).
 
 Planned maintenance: probe/maintenance.json lists windows (UTC, at most 7 days each) during which a failure is
 printed as a warning and the run stays green. A window ends on its own, so the silence cannot be forgotten.
@@ -50,6 +51,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -93,7 +95,7 @@ REMINDER_HOUR_UTC = 8                         # the quiet-repository reminder: e
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 TITLE_OK = "data.metroline.app: ok"
 TITLE_HELD = "data.metroline.app: ok, with something to look at (no alert at this run)"
-TITLE_CDN = "The CDN keeps the app config file too long"
+TITLE_CDN = "The CDN does not follow the server's five minutes for the app config file"
 TITLE_DOWN = "data.metroline.app is down or unhealthy"
 TITLE_SILENCED = "data.metroline.app is down or unhealthy (alert silenced)"
 TITLE_QUIET = "The probe is about to be switched off"
@@ -117,19 +119,29 @@ def _age(headers):
         return None
 
 
+def _max_age(headers):
+    """The `max-age` of the answer's Cache-Control (how long a client is told it may keep it), else None."""
+    try:
+        m = re.search(r"(?:^|,)\s*max-age=(\d{1,9})\s*(?:,|$)", str(headers.get("Cache-Control", "")).lower())
+    except AttributeError:
+        return None
+    return int(m.group(1)) if m else None
+
+
 def fetch(url: str, now) -> dict:
     """GET `url`: past the CDN's cache when `now` is a time (a query string nobody asked before), exactly as it is
     when `now` is None (what the CDN's cache gives). {"status": int or None, "body": bytes, "error": text or None,
-    "age": seconds the CDN held the copy, or None}."""
+    "age": seconds the CDN held the copy, or None, "max_age": seconds a client is told it may keep it, or None}."""
     address = url if now is None else f"{url}?t={int(now)}"
     req = urllib.request.Request(address, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
         with _OPENER.open(req, timeout=TIMEOUT_S) as r:
-            return {"status": r.status, "body": r.read(MAX_BODY + 1), "error": None, "age": _age(r.headers)}
+            return {"status": r.status, "body": r.read(MAX_BODY + 1), "error": None, "age": _age(r.headers),
+                    "max_age": _max_age(r.headers)}
     except urllib.error.HTTPError as e:
-        return {"status": e.code, "body": b"", "error": None, "age": _age(e.headers)}
+        return {"status": e.code, "body": b"", "error": None, "age": _age(e.headers), "max_age": _max_age(e.headers)}
     except Exception as e:  # noqa: BLE001
-        return {"status": None, "body": b"", "error": f"{type(e).__name__}: {e}"[:200], "age": None}
+        return {"status": None, "body": b"", "error": f"{type(e).__name__}: {e}"[:200], "age": None, "max_age": None}
 
 
 def parse_time(text):
@@ -261,16 +273,27 @@ def check_apps_address(resp: dict, published: dict, now: float):
             f"the CDN is holding a copy longer than it may"], []
 
 
-def check_cdn(resp: dict):
-    """(problems, notes) of the CDN's time-to-live for the app config file, from the age of the copy it gives at
-    CANARY_URL. No cached copy there (the first request at that CDN location) says nothing."""
-    age = resp.get("age")
-    if resp.get("status") != 200 or not isinstance(age, int) or isinstance(age, bool) or age <= CDN_MAX_AGE_S:
-        return [], []
-    text = (f"the CDN gave a copy of the app config file that it has held for {_hours(age)}: the server allows "
-            f"{app_config.SERVE_MAX_AGE_S // 60} minutes, so the CDN's cache rule ignores the server's header and a "
-            f"change could reach some players that late")
-    return ([text], []) if CDN_MUST_HONOUR_MAX_AGE else ([], [f"warning: {text}"])
+def _seconds(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def check_cdn(resp: dict, fresh: dict = None):
+    """(problems, notes) of what the CDN does to the five minutes the server allows for the app config file. Two
+    signs, each enough: the header the clients get (`fresh`: the file asked past the cache, so the header is the
+    server's unless the CDN rewrote it) and the age of the copy the CDN gives at CANARY_URL (no cached copy there,
+    the first request at that CDN location, says nothing)."""
+    minutes = app_config.SERVE_MAX_AGE_S // 60
+    found = []
+    told = _seconds((fresh or {}).get("max_age"))
+    if (fresh or {}).get("status") == 200 and told is not None and told > app_config.SERVE_MAX_AGE_S:
+        found.append(f"the CDN hands the app config file to the clients with max-age={told} ({_hours(told)}): the "
+                     f"server says {minutes} minutes, so the CDN's rule for this file rewrites the server's header")
+    age = _seconds(resp.get("age"))
+    if resp.get("status") == 200 and age is not None and age > CDN_MAX_AGE_S:
+        found.append(f"the CDN gave a copy of the app config file that it has held for {_hours(age)}: the server "
+                     f"allows {minutes} minutes, so the CDN's cache rule ignores the server's header and a change "
+                     f"could reach some players that late")
+    return (found, []) if CDN_MUST_HONOUR_MAX_AGE else ([], [f"warning: {text}" for text in found])
 
 
 def check_once(fetcher, now: float):
@@ -278,11 +301,12 @@ def check_once(fetcher, now: float):
     status_doc, problems, notes, soft = check_status(fetcher(STATUS_URL, now), now)
     if status_doc is None:
         return problems, notes, soft    # the server is not answering: the other requests would only repeat it
-    more, config_notes = check_config(fetcher(CONFIG_URL, now), status_doc)
+    fresh = fetcher(CONFIG_URL, now)
+    more, config_notes = check_config(fresh, status_doc)
     problems, notes = problems + more, notes + config_notes
     if not more:                        # the file is there and is the published one: what do the apps get?
         for found, said in (check_apps_address(fetcher(app_config.url(now), None), status_doc["app_config"], now),
-                            check_cdn(fetcher(CANARY_URL, None))):
+                            check_cdn(fetcher(CANARY_URL, None), fresh)):
             problems, notes = problems + found, notes + said
     return problems, notes, soft
 
