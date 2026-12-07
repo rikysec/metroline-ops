@@ -83,7 +83,8 @@ STALE_GRACE_S = 2 * app_config.SERVE_MAX_AGE_S
 CDN_MAX_AGE_S = 2 * app_config.SERVE_MAX_AGE_S     # a cached copy older than this: the CDN ignores the server's header
 # False: a CDN that keeps the app config file longer than the server allows is a warning in the run summary.
 # True: it fails the run. Switch it on once the CDN's cache rule for /demand/ follows the server's headers (README,
-# "The app config file", Freshness), so that a later change of that rule is noticed.
+# "The app config file", Freshness) and the copies made under the old rule are gone (a day later, or after a purge
+# of CANARY_URL), so that a later change of that rule is noticed.
 CDN_MUST_HONOUR_MAX_AGE = False
 MAINTENANCE_FILE = os.path.join(HERE, "maintenance.json")
 MAINTENANCE_MAX_S = 7 * 86400

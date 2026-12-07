@@ -151,11 +151,12 @@ in code are `fleet/app_config.py`.
   fixed one: until it is changed, a change can reach some players as late as that fixed time. How to tell, from
   anywhere:
   ```
-  u="https://data.metroline.app/demand/app_config.json?t=1"      # an address nobody else asks for
-  curl -s -o /dev/null -A "Mozilla/5.0" "$u"; sleep 660          # 11 minutes
+  u="https://data.metroline.app/demand/app_config.json?t=$(date +%s)"   # an address never asked before
+  curl -s -o /dev/null -A "Mozilla/5.0" "$u"; sleep 660                 # 11 minutes
   curl -sI -A "Mozilla/5.0" "$u" | grep -i -e '^age' -e '^cf-cache-status'
   ```
   A CDN that follows the header answers `EXPIRED`, `REVALIDATED` or `MISS`, never `HIT` with an `age` above 300.
+  (A new address each time: a copy made before the CDN rule was changed keeps the lifetime it was given then.)
   The external probe looks at the same thing at every run (below) and, once `CDN_MUST_HONOUR_MAX_AGE` in
   `probe/check.py` is switched to `True`, fails when the CDN keeps a copy too long. By hand always add
   `?t=$(date +%s)`: that address was never asked before, so the answer comes from the server.
@@ -237,8 +238,9 @@ by design (the guard stopped the job to protect the other service) and is only n
 nobody else asks for (`?t=0`): only the CDN's own time-to-live renews that copy, so its `Age` shows how long the CDN
 keeps this file. More than 10 minutes means the CDN's cache rule ignores the 5 minutes the server asks for ("The
 app config file", Freshness). Today that is a warning in the run summary; set `CDN_MUST_HONOUR_MAX_AGE = True` in
-`probe/check.py` once the CDN rule follows the server's headers, and from then on it fails the run. The CDN caches
-per location and the runners move around, so this looks at one location at a time: over a day it sees several.
+`probe/check.py` once the CDN rule follows the server's headers **and** the copies made under the old rule are gone
+(a day later, or after purging that address at the CDN): from then on it fails the run. The CDN caches per location
+and the runners move around, so this looks at one location at a time: over a day it sees several.
 
 No secret and no third-party service are involved. The workflow has no permissions (`permissions: {}`), uses no
 action (it fetches this public repository with plain `git`), and the script reads nothing but those two addresses.
