@@ -228,6 +228,14 @@ notification settings above.
 
 * GitHub runs schedules on a best-effort basis: a run may start minutes late or be skipped when GitHub is busy.
   Expect to hear of an outage within 15 to 30 minutes, not within seconds.
+* GitHub may also not start a schedule at all, and says so nowhere: the workflow is listed as active, a run by hand
+  works, and no scheduled run appears. This is what happened when this workflow was first pushed (7 December 2026:
+  no scheduled run in the first nine hours; switching the workflow off and on, and then a commit that changed the
+  `cron` line, did not bring one within the hour). The probe is only as good as GitHub's timer, so check that it
+  is alive: `gh run list --workflow probe.yml --event schedule --limit 3` (or Actions › probe, filter
+  `event:schedule`) must show a run less than an hour old. If it does not, write to GitHub Support (repository,
+  workflow path, `cron` line, the missed times) or start the workflow from another timer: `workflow_dispatch` is
+  there for that, and a run started on the repository owner's behalf alerts the owner in the same way.
 * GitHub turns off the scheduled workflows of a public repository after 60 days without a commit. The probe
   watches this itself: from the 50th quiet day one run a day (the first after 08:00 UTC) fails with "this
   repository has had no commit for N days". `git commit --allow-empty -m "Keep the probe scheduled" && git push`
