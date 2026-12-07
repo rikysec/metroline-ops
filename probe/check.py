@@ -21,7 +21,8 @@ Planned maintenance: probe/maintenance.json lists windows (UTC, at most 7 days e
 printed as a warning and the run stays green. A window ends on its own, so the silence cannot be forgotten.
 
 The probe also watches itself: GitHub switches the scheduled workflows of a public repository off after 60 days
-without a commit. From the 50th quiet day one run a day (08:07 UTC) fails with that message, until a commit is pushed.
+without a commit. From the 50th quiet day one run a day (the first after 08:00 UTC) fails with that message, until a
+commit is pushed.
 
     python3 probe/check.py                    what the workflow runs
     python3 probe/check.py --once             one attempt, no waiting (to try it by hand)

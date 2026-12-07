@@ -229,9 +229,9 @@ notification settings above.
 * GitHub runs schedules on a best-effort basis: a run may start minutes late or be skipped when GitHub is busy.
   Expect to hear of an outage within 15 to 30 minutes, not within seconds.
 * GitHub turns off the scheduled workflows of a public repository after 60 days without a commit. The probe
-  watches this itself: from the 50th quiet day one run a day (08:07 UTC) fails with "this repository has had no
-  commit for N days". `git commit --allow-empty -m "Keep the probe scheduled" && git push` resets the clock. If
-  the schedule was turned off anyway: Actions › probe › Enable workflow.
+  watches this itself: from the 50th quiet day one run a day (the first after 08:00 UTC) fails with "this
+  repository has had no commit for N days". `git commit --allow-empty -m "Keep the probe scheduled" && git push`
+  resets the clock. If the schedule was turned off anyway: Actions › probe › Enable workflow.
 * It watches the data host only, and says that something is wrong, not why.
 
 ## The POI fleet
