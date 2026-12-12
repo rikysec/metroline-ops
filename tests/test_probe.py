@@ -402,14 +402,36 @@ def window(start, end, note="system update"):
 def test_an_open_maintenance_window_turns_the_alert_into_a_warning():
     host = Host((answer(530), ok(CONFIG)))
     result = host.run(maintenance={"windows": [window(-3600, 3600)]})
-    assert result["rc"] == 0 and not result["ok"] and len(host.slept) == 4           # still looked, still reported
+    assert result["rc"] == 0 and not result["ok"]                                    # still looked, still reported
     assert result["silenced"] == f"maintenance window until {stamp(NOW + 3600)} (system update)"
+    # …once: a run inside a window cannot alert, so it does not wait to ride out a hiccup. In a private repository
+    # every minute is billed: a host down for a whole 7-day window costs about 1 minute a run instead of about 5
+    # (README, "Limits")
+    assert result["attempts"] == 1 and host.slept == [] and host.asked == [P.STATUS_URL]
+    assert host.lines[0] == "attempt 1/1 failed:"
     assert host.lines[-1].startswith("::warning title=data.metroline.app is down or unhealthy (alert silenced)::"
                                      "the status page answered 530")
     text = P.summary_markdown(result)
     assert text.startswith("### data.metroline.app is down or unhealthy (alert silenced)\n\nNo alert: maintenance window")
     # a healthy host inside a window is simply healthy
     assert Host(HEALTHY).run(maintenance={"windows": [window(-3600, 3600)]})["silenced"] is None
+
+
+def test_a_run_belongs_to_the_window_it_starts_in():
+    """A run that starts inside a window stays silenced even if the window ends while it looks (the next run, 30
+    minutes later, alerts); a run that starts before a window looks as usual and is silenced if the window has begun
+    by its end, as before."""
+    lines, slept, ticks = [], [], iter(range(NOW, NOW + 3600, 20))           # every reading of the clock: 20 s later
+    result = P.run(fetcher=lambda url, now: DOWN, clock=lambda: next(ticks), sleep=slept.append, out=lines.append,
+                   maintenance={"windows": [window(-3600, 10)]})
+    assert result["rc"] == 0 and result["attempts"] == 1 and slept == []
+    assert result["silenced"] == f"maintenance window until {stamp(NOW + 10)} (system update)"
+    host = Host((answer(530), ok(CONFIG)))
+    result = host.run(maintenance={"windows": [window(120, 3600)]})
+    assert result["rc"] == 0 and result["attempts"] == 5 and host.slept == [60, 60, 60, 60]
+    assert result["silenced"] == f"maintenance window until {stamp(NOW + 3600)} (system update)"
+    host = Host((answer(530), ok(CONFIG)))
+    assert host.run(maintenance={"windows": [window(600, 3600)]})["rc"] == 1          # not begun by the end of the run
 
 
 @pytest.mark.parametrize("maintenance", [
@@ -477,7 +499,7 @@ def test_a_quiet_repository_is_announced_every_morning_before_github_stops_the_s
 
 
 def test_a_private_repository_gets_no_quiet_repository_reminder():
-    """GitHub keeps the schedules of a private repository however quiet it is: there the reminder would be a false
+    """GitHub documents the 60-day rule for public repositories only: in a private one the reminder would be a false
     alarm. Only a clear True says private; anything else keeps the reminder (a needless e-mail or two a day after 50
     quiet days is better than a schedule switched off without a word)."""
     now = at(8)

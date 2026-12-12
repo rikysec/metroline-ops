@@ -29,14 +29,17 @@ players late (a warning in the summary until CDN_MUST_HONOUR_MAX_AGE is switched
 browser User-Agent (the CDN refuses the default one of HTTP libraries).
 
 Planned maintenance: probe/maintenance.json lists windows (UTC, at most 7 days each) during which a failure is
-printed as a warning and the run stays green. A window ends on its own, so the silence cannot be forgotten.
+printed as a warning and the run stays green. A run that starts inside a window looks once, without the waits: it
+cannot alert anyway, and in a private repository every minute of a run is billed. A window ends on its own, so the
+silence cannot be forgotten.
 
 The probe also watches itself: GitHub switches the scheduled workflows of a public repository off after 60 days
-without activity (a private repository keeps them). From the 50th day without a commit the runs that start between
-08:00 and 09:00 UTC fail with that message (scheduled runs start late or are skipped: a narrower window could be
-missed every day), until a commit is pushed. Not when the workflow says the repository is private: there the
-reminder would be a false alarm. When the workflow cannot tell, the reminder stays: a needless reminder after 50
-quiet days costs an e-mail or two a day, a schedule switched off without a word costs the whole watch.
+without activity (its documentation states this rule for public repositories only, so a private repository is taken
+to keep them). From the 50th day without a commit the runs that start between 08:00 and 09:00 UTC fail with that
+message (scheduled runs start late or are skipped: a narrower window could be missed every day), until a commit is
+pushed. Not when the workflow says the repository is private: there the reminder would be a false alarm. When the
+workflow cannot tell, the reminder stays: a needless reminder after 50 quiet days costs an e-mail or two a day, a
+schedule switched off without a word costs the whole watch.
 
     python3 probe/check.py                    what the workflow runs
     python3 probe/check.py --once             one attempt, no waiting (to try it by hand)
@@ -364,7 +367,7 @@ def repo_quiet_problem(last_commit_epoch, now: float, private: bool = False):
     """The reminder that this probe is about to be switched off by GitHub, else None. Every run that starts in
     REMINDER_HOUR_UTC (two a day): scheduled runs often start 10-20 minutes late or are skipped, and a reminder tied
     to one run of the hour could be missed on every one of the ten days that are left. Never when `private` is True:
-    GitHub keeps the schedules of a private repository however quiet it is."""
+    GitHub documents the 60-day rule for public repositories only, so there the reminder would be a false alarm."""
     if private is True:
         return None
     if not isinstance(last_commit_epoch, (int, float)) or isinstance(last_commit_epoch, bool):
@@ -380,18 +383,22 @@ def repo_quiet_problem(last_commit_epoch, now: float, private: bool = False):
 # ----------------------------------------------------------------------------------------------- run
 def run(fetcher=fetch, clock=time.time, sleep=time.sleep, attempts=ATTEMPTS, wait_s=WAIT_S, out=print,
         maintenance=None, last_commit_epoch=None, repo_private=False) -> dict:
-    """Look up to `attempts` times, `wait_s` apart; the first clean look wins. `repo_private`: True only when GitHub
-    said the repository is private (no quiet-repository reminder then).
+    """Look up to `attempts` times, `wait_s` apart; the first clean look wins. A run that starts inside a maintenance
+    window looks once: it cannot alert, so the waits would only cost runner minutes (billed in a private repository),
+    and it stays silenced even if the window ends while it looks. `repo_private`: True only when GitHub said the
+    repository is private (no quiet-repository reminder then).
     {"rc": 0 or 1, "ok": bool, "title": text, "silenced": text or None, "problems": [...], "notes": [...],
     "held": [soft findings that did not fail this run], "attempts": n}."""
     problems, notes, held, n = [], [], [], 0
     started = clock()
-    for n in range(1, attempts + 1):
+    window = maintenance_note(maintenance, started)
+    looks = 1 if window else attempts
+    for n in range(1, looks + 1):
         problems, notes, soft = check_once(fetcher, clock())
         due = [f["text"] for f in soft if alert_due(f["since"], started)]
         held = [f["text"] for f in soft if not alert_due(f["since"], started)]
         if not problems and not due:
-            out(f"ok at attempt {n}/{attempts}: " + "; ".join(notes))
+            out(f"ok at attempt {n}/{looks}: " + "; ".join(notes))
             for note in notes:
                 if note.startswith("warning: "):
                     out(f"::warning title={TITLE_CDN}::{note[len('warning: '):]}")
@@ -406,12 +413,12 @@ def run(fetcher=fetch, clock=time.time, sleep=time.sleep, attempts=ATTEMPTS, wai
                     "notes": notes, "held": held, "attempts": n}
         problems = problems + due + held   # an alert goes out anyway: it carries everything that was found
         held = []
-        out(f"attempt {n}/{attempts} failed:")
+        out(f"attempt {n}/{looks} failed:")
         for p in problems:
             out(f"  - {p}")
-        if n < attempts:
+        if n < looks:
             sleep(wait_s)
-    silenced = maintenance_note(maintenance, clock())
+    silenced = maintenance_note(maintenance, clock()) or window
     text = "; ".join(problems)
     title = TITLE_SILENCED if silenced else TITLE_DOWN
     out(f"::{'warning' if silenced else 'error'} title={title}::{text}" + (f" [{silenced}]" if silenced else ""))

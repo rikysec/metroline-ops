@@ -1,7 +1,8 @@
 # The external probe of data.metroline.app (README, "The external probe").
 #
-# Every 30 minutes a GitHub-hosted runner reads two public addresses (probe/check.py). When the data host is down or
-# unhealthy the run fails, and GitHub's own "run failed" e-mail reaches the owner of this repository.
+# Every 30 minutes a GitHub-hosted runner fetches this repository, asks GitHub's API whether it is private, and reads
+# two public addresses (probe/check.py). When the data host is down or unhealthy the run fails, and GitHub's own
+# "run failed" e-mail reaches the owner of this repository.
 # No secret, no third-party action, no personal data. Nothing here touches the server.
 # The repository may be private or public: the run fetches it with its own short-lived token (GITHUB_TOKEN, read-only
 # here), which only the fetch step gets and which is never printed or stored. The step that runs check.py has none.
@@ -46,8 +47,9 @@ jobs:
             git -C src fetch --quiet --depth 1 origin "$GITHUB_SHA"
           git -C src checkout --quiet FETCH_HEAD
           echo "PROBE_LAST_COMMIT_EPOCH=$(git -C src log -1 --format=%ct)" >> "$GITHUB_ENV"
-          # GitHub's own answer to "is this repository private?" (the header goes to curl on its standard input).
-          # Without an answer: unknown, and check.py keeps the quiet-repository reminder (README, "Limits")
+          # GitHub's own answer to "is this repository private?" (the header goes to curl on its standard input; any
+          # run's token may read the repository's metadata, whatever its permissions say). Without an answer:
+          # unknown, and check.py keeps the quiet-repository reminder (README, "Limits")
           private=$(printf 'Authorization: Bearer %s\n' "$TOKEN" \
             | curl -fsS --max-time 20 -H @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY" \
             | python3 -c 'import json, sys; print(str(json.load(sys.stdin)["private"] is True).lower())' 2>/dev/null) \
