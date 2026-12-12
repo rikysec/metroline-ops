@@ -2,7 +2,8 @@
 heartbeat, a job of every tick that is ko, a missing or invalid app config file, the apps' own address giving nothing
 usable or an old file), what does not (one hiccup, a job paused by the guard), what fails a run only now and then (a
 daily job that is ko, a job paused for days), the CDN's time-to-live seen from the age of a cached copy, the
-maintenance windows, the reminder that keeps the probe itself alive, and the HTTP client against a local server.
+maintenance windows, the reminder that keeps the probe itself alive (not in a private repository), and the HTTP client
+against a local server.
 Offline, standard library only."""
 import calendar
 import hashlib
@@ -120,7 +121,8 @@ def test_a_host_that_stays_down_fails_after_a_few_minutes():
                               "the status page answered 530 (the CDN cannot reach the server)")
     # while the status page is down the second address is not asked: it would only repeat the news
     assert host.asked == [P.STATUS_URL] * 5
-    # "a few minutes": long enough to ride out a restart, short enough for a run every 15 minutes
+    # "a few minutes": long enough to ride out a restart, short enough for a run every 30 minutes (and each of those
+    # minutes is billed in a private repository)
     assert 180 <= (P.ATTEMPTS - 1) * P.WAIT_S <= 360
     assert P.REQUESTS_PER_LOOK == 4
     assert P.ATTEMPTS * P.REQUESTS_PER_LOOK * P.TIMEOUT_S + (P.ATTEMPTS - 1) * P.WAIT_S < 12 * 60   # the workflow's timeout
@@ -229,7 +231,7 @@ def jobs_with(name, state):
 
 def test_a_daily_job_that_is_ko_alerts_in_its_first_hour_and_then_once_a_day():
     """`ko` lasts until the job's next good run: 12 hours for the POI fleet, a day for the daily jobs. One failed run
-    of a job that does not touch the players must not fail 96 probe runs."""
+    of a job that does not touch the players must not fail 48 probe runs."""
     assert P.ALERT_FIRST_S == 3600 and P.ALERT_EVERY_S == 86400
 
     def look(ago_s):
@@ -255,8 +257,8 @@ def test_a_daily_job_that_is_ko_alerts_in_its_first_hour_and_then_once_a_day():
     for ago in (86400, 86400 + 1800, 3 * 86400 + 3599):                      # still there a day later: one hour again
         assert look(ago).run()["rc"] == 1, ago
     assert look(86400 + 3600).run()["rc"] == 0 and look(-120).run()["rc"] == 1          # a clock a little ahead: alert
-    # at most four scheduled runs (one every 15 minutes) start within an hour
-    assert P.ALERT_FIRST_S // (15 * 60) == 4
+    # two scheduled runs (one every 30 minutes) start within an hour when GitHub starts them on time
+    assert P.ALERT_FIRST_S // (30 * 60) == 2
 
 
 def test_the_window_is_counted_from_the_start_of_the_run():
@@ -418,7 +420,7 @@ def test_an_open_maintenance_window_turns_the_alert_into_a_warning():
     {"windows": [window(3600, -3600)]},                                   # ends before it starts
     {"windows": [{"from": "2027-01-20", "until": "2027-01-21"}]},         # not UTC stamps
     {"windows": [dict(window(-3600, 3600), forever=True)]},               # unknown key
-    {"windows": [window(-3600, 3600, note="call someone@example.com")]},  # an address in a public repository
+    {"windows": [window(-3600, 3600, note="call someone@example.com")]},  # an address: the repository may be public
     {"windows": [None, 5, "x"]},
 ])
 def test_nothing_else_silences_the_alert(maintenance):
@@ -450,13 +452,14 @@ def at(hour, minute=7):
 
 
 def test_a_quiet_repository_is_announced_every_morning_before_github_stops_the_schedule():
-    """GitHub disables the scheduled workflows of a public repository after 60 days without a commit."""
+    """GitHub disables the scheduled workflows of a public repository after 60 days without activity."""
     assert P.REPO_QUIET_MAX_S == 50 * 86400
     now = at(8)
     assert P.repo_quiet_problem(now - 49 * 86400, now) is None
     msg = P.repo_quiet_problem(now - 51 * 86400, now)
     assert msg.startswith("this repository has had no commit for 51 days") and "Push any commit" in msg
-    # scheduled runs start late or are skipped: every run of that hour reminds (at most four), not only the first
+    # scheduled runs start late or are skipped: every run of that hour reminds (two, or three with a late one), not
+    # only the first
     for hour, minute in ((8, 0), (8, 16), (8, 22), (8, 59)):
         assert P.repo_quiet_problem(at(hour, minute) - 51 * 86400, at(hour, minute)) is not None
     for hour, minute in ((7, 59), (9, 0), (9, 7), (20, 7)):                         # every other run of the day: quiet
@@ -473,12 +476,41 @@ def test_a_quiet_repository_is_announced_every_morning_before_github_stops_the_s
     assert host.run(last_commit_epoch=NOW - 5 * 86400)["rc"] == 0
 
 
+def test_a_private_repository_gets_no_quiet_repository_reminder():
+    """GitHub keeps the schedules of a private repository however quiet it is: there the reminder would be a false
+    alarm. Only a clear True says private; anything else keeps the reminder (a needless e-mail or two a day after 50
+    quiet days is better than a schedule switched off without a word)."""
+    now = at(8)
+    for t in (now, at(8, 0), at(8, 59)):
+        assert P.repo_quiet_problem(t - 51 * 86400, t, private=True) is None
+        assert P.repo_quiet_problem(t - 400 * 86400, t, private=True) is None
+    for unsure in (False, None, "true", 1):
+        assert P.repo_quiet_problem(now - 51 * 86400, now, private=unsure) is not None, unsure
+    assert P.repo_quiet_problem(now - 51 * 86400, now) is not None                       # the default: keep it
+
+    def quiet_run(**kw):
+        host = Host(HEALTHY)
+        host.t = now
+        host.looks = [(ok(status(heartbeat=stamp(now - 60))), ok(CONFIG))]
+        return host.run(last_commit_epoch=now - 55 * 86400, **kw), host
+
+    result, host = quiet_run(repo_private=True)
+    assert result["rc"] == 0 and result["title"] == "data.metroline.app: ok" and result["problems"] == []
+    assert not any("switched off" in ln for ln in host.lines)
+    assert quiet_run(repo_private=False)[0]["rc"] == 1
+    assert quiet_run()[0]["title"] == "The probe is about to be switched off"
+    # the data host is still watched in a private repository: a host that is down fails the run as anywhere
+    result = Host((answer(530), ok(CONFIG))).run(last_commit_epoch=NOW - 55 * 86400, repo_private=True)
+    assert result["rc"] == 1 and result["title"] == "data.metroline.app is down or unhealthy"
+
+
 def test_main_reads_its_environment_and_writes_the_run_summary(tmp_path, monkeypatch):
     host = Host(HEALTHY)
     stand_ins = {"fetcher": host.fetch, "clock": lambda: host.t, "sleep": host.sleep, "out": host.lines.append}
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.delenv("PROBE_TEST_ALERT", raising=False)
+    monkeypatch.delenv("PROBE_REPO_PRIVATE", raising=False)
     monkeypatch.setenv("PROBE_LAST_COMMIT_EPOCH", str(NOW - 86400))
     assert P.main([], **stand_ins) == 0
     assert summary.read_text().startswith("### data.metroline.app: ok\n\n- heartbeat 2 min ago\n")
@@ -488,6 +520,12 @@ def test_main_reads_its_environment_and_writes_the_run_summary(tmp_path, monkeyp
     monkeypatch.setenv("PROBE_LAST_COMMIT_EPOCH", str(host.t - 51 * 86400))
     assert P.main([], **stand_ins) == 1
     assert "### The probe is about to be switched off\n\nAfter 1 look(s):\n\n- this repository has had no commit for 51 days" in summary.read_text()
+    # …unless the workflow says that the repository is private; an empty or odd value keeps the reminder
+    for value, rc in (("true", 0), (" TRUE\n", 0), ("false", 1), ("unknown", 1), ("", 1), ("yes", 1)):
+        monkeypatch.setenv("PROBE_REPO_PRIVATE", value)
+        assert P.main([], **stand_ins) == rc, value
+    monkeypatch.delenv("PROBE_REPO_PRIVATE")
+    assert P.main([], **stand_ins) == 1
     monkeypatch.setenv("PROBE_LAST_COMMIT_EPOCH", "not a number")
     assert P.main([], **stand_ins) == 0
     # the test alert: one look, then a failure on purpose
@@ -583,4 +621,4 @@ def test_the_probe_reads_public_addresses_only_and_holds_no_secret():
             assert word not in text.lower().replace("no secret", "").replace("no token", ""), (name, word)
     with open(os.path.join(ROOT, "probe", "check.py"), encoding="utf-8") as f:
         env = set(re.findall(r"environ(?:\.get)?\(\"([A-Z_]+)\"", f.read()))
-    assert env == {"GITHUB_STEP_SUMMARY", "PROBE_LAST_COMMIT_EPOCH", "PROBE_TEST_ALERT"}
+    assert env == {"GITHUB_STEP_SUMMARY", "PROBE_LAST_COMMIT_EPOCH", "PROBE_REPO_PRIVATE", "PROBE_TEST_ALERT"}

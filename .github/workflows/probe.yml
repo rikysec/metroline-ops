@@ -1,13 +1,20 @@
 # The external probe of data.metroline.app (README, "The external probe").
 #
-# Every 15 minutes a GitHub-hosted runner reads two public addresses (probe/check.py). When the data host is down or
+# Every 30 minutes a GitHub-hosted runner reads two public addresses (probe/check.py). When the data host is down or
 # unhealthy the run fails, and GitHub's own "run failed" e-mail reaches the owner of this repository.
-# No secret, no permission, no third-party action, no personal data. Nothing here touches the server.
+# No secret, no third-party action, no personal data. Nothing here touches the server.
+# The repository may be private or public: the run fetches it with its own short-lived token (GITHUB_TOKEN, read-only
+# here), which only the fetch step gets and which is never printed or stored. The step that runs check.py has none.
 name: probe
 
 on:
   schedule:
-    - cron: "6,21,36,51 * * * *"    # every 15 minutes, away from the top of the hour (GitHub's busiest moment)
+    # Every 30 minutes, away from the top of the hour (GitHub's busiest moment). A private repository pays for its
+    # runner minutes, each job rounded up to whole minutes (one for a run of a few seconds): 48 runs a day are about
+    # 1,490 minutes a month, within the 2,000 that GitHub Free includes ($12 at $0.006 a minute). Every 15 minutes
+    # (about 2,980) would use them up, and GitHub then blocks the runs until the next month: the probe would stop.
+    # README, "Limits".
+    - cron: "6,36 * * * *"
   workflow_dispatch:
     inputs:
       test_alert:
@@ -15,21 +22,38 @@ on:
         type: boolean
         default: false
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   probe:
     name: data.metroline.app
     runs-on: ubuntu-latest
+    # check.py's own worst case is 9 minutes (5 looks of 4 requests of at most 15 s, 4 waits of a minute), plus the
+    # fetch: 12 cuts off only a run that hangs, and bounds what one can cost in a private repository
     timeout-minutes: 12
     steps:
-      - name: Fetch this repository with plain git (it is public, so no token and no action)
+      - name: Fetch this repository with plain git and the run's own read-only token
+        env:
+          TOKEN: ${{ github.token }}
         run: |
           git -c init.defaultBranch=main init --quiet src
           git -C src remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git -C src fetch --quiet --depth 1 origin "$GITHUB_SHA"
+          # the header goes to this one git command through its environment: not on its command line (ps), not in
+          # src/.git/config, and only to this server
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            git -C src fetch --quiet --depth 1 origin "$GITHUB_SHA"
           git -C src checkout --quiet FETCH_HEAD
           echo "PROBE_LAST_COMMIT_EPOCH=$(git -C src log -1 --format=%ct)" >> "$GITHUB_ENV"
+          # GitHub's own answer to "is this repository private?" (the header goes to curl on its standard input).
+          # Without an answer: unknown, and check.py keeps the quiet-repository reminder (README, "Limits")
+          private=$(printf 'Authorization: Bearer %s\n' "$TOKEN" \
+            | curl -fsS --max-time 20 -H @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY" \
+            | python3 -c 'import json, sys; print(str(json.load(sys.stdin)["private"] is True).lower())' 2>/dev/null) \
+            || private=unknown
+          echo "Repository private: $private"
+          echo "PROBE_REPO_PRIVATE=$private" >> "$GITHUB_ENV"
       - name: Check the data host
         env:
           PROBE_TEST_ALERT: ${{ inputs.test_alert }}

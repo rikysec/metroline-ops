@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check.py — the external probe of data.metroline.app (.github/workflows/probe.yml, every 15 minutes).
+"""check.py — the external probe of data.metroline.app (.github/workflows/probe.yml, every 30 minutes).
 
 The data host is one home server: when it goes down, nothing on it can say so. This script runs far from it, on a
 GitHub-hosted runner, reads two PUBLIC addresses and exits 1 when something is wrong, so that GitHub's own
@@ -32,15 +32,20 @@ Planned maintenance: probe/maintenance.json lists windows (UTC, at most 7 days e
 printed as a warning and the run stays green. A window ends on its own, so the silence cannot be forgotten.
 
 The probe also watches itself: GitHub switches the scheduled workflows of a public repository off after 60 days
-without a commit. From the 50th quiet day the runs that start between 08:00 and 09:00 UTC fail with that message
-(scheduled runs start late or are skipped: a narrower window could be missed every day), until a commit is pushed.
+without activity (a private repository keeps them). From the 50th day without a commit the runs that start between
+08:00 and 09:00 UTC fail with that message (scheduled runs start late or are skipped: a narrower window could be
+missed every day), until a commit is pushed. Not when the workflow says the repository is private: there the
+reminder would be a false alarm. When the workflow cannot tell, the reminder stays: a needless reminder after 50
+quiet days costs an e-mail or two a day, a schedule switched off without a word costs the whole watch.
 
     python3 probe/check.py                    what the workflow runs
     python3 probe/check.py --once             one attempt, no waiting (to try it by hand)
     python3 probe/check.py --test-alert       fail on purpose: does the alert e-mail arrive?
 
-Environment (set by the workflow, both optional): PROBE_LAST_COMMIT_EPOCH (unix time of the newest commit),
-PROBE_TEST_ALERT=true (same as --test-alert); GITHUB_STEP_SUMMARY (GitHub's own: where the run page's summary goes).
+Environment (set by the workflow, all optional): PROBE_LAST_COMMIT_EPOCH (unix time of the newest commit),
+PROBE_REPO_PRIVATE=true (GitHub says the repository is private: no quiet-repository reminder; anything else, or
+nothing, keeps it), PROBE_TEST_ALERT=true (same as --test-alert); GITHUB_STEP_SUMMARY (GitHub's own: where the run
+page's summary goes).
 
 Standard library only (Python >= 3.9).
 """
@@ -218,7 +223,7 @@ def alert_due(since, now: float) -> bool:
     """Does a soft finding fail the run that starts at `now`? In its first hour, and then for one hour every day it
     lasts (`since`: when it began). Without `since` (a status that does not say): in the first hour of every six,
     by the clock. Whole hours on purpose: scheduled runs start late or are skipped, and a narrower window could be
-    missed altogether. That is at most four e-mails each time instead of one every 15 minutes."""
+    missed altogether. That is about two e-mails each time instead of one every 30 minutes."""
     if since is None:
         return time.gmtime(now).tm_hour % FALLBACK_EVERY_H == 0
     elapsed = now - since
@@ -324,7 +329,7 @@ def window_problems(w) -> list:
         out.append(f"until must be after from, at most {MAINTENANCE_MAX_S // 86400} days later")
     note = w.get("note", "")
     if not isinstance(note, str) or len(note) > 120 or "@" in note or "\n" in note:
-        out.append("note: a short text (no addresses: this repository is public)")
+        out.append("note: a short text (no addresses: this repository may be public)")
     return out
 
 
@@ -355,10 +360,13 @@ def load_maintenance(path=MAINTENANCE_FILE):
 
 
 # ----------------------------------------------------------------------------------------------- the probe itself
-def repo_quiet_problem(last_commit_epoch, now: float):
+def repo_quiet_problem(last_commit_epoch, now: float, private: bool = False):
     """The reminder that this probe is about to be switched off by GitHub, else None. Every run that starts in
-    REMINDER_HOUR_UTC (at most four a day): scheduled runs often start 10-20 minutes late or are skipped, and a
-    reminder tied to the first quarter of the hour could be missed on every one of the ten days that are left."""
+    REMINDER_HOUR_UTC (two a day): scheduled runs often start 10-20 minutes late or are skipped, and a reminder tied
+    to one run of the hour could be missed on every one of the ten days that are left. Never when `private` is True:
+    GitHub keeps the schedules of a private repository however quiet it is."""
+    if private is True:
+        return None
     if not isinstance(last_commit_epoch, (int, float)) or isinstance(last_commit_epoch, bool):
         return None
     quiet = now - last_commit_epoch
@@ -371,8 +379,9 @@ def repo_quiet_problem(last_commit_epoch, now: float):
 
 # ----------------------------------------------------------------------------------------------- run
 def run(fetcher=fetch, clock=time.time, sleep=time.sleep, attempts=ATTEMPTS, wait_s=WAIT_S, out=print,
-        maintenance=None, last_commit_epoch=None) -> dict:
-    """Look up to `attempts` times, `wait_s` apart; the first clean look wins.
+        maintenance=None, last_commit_epoch=None, repo_private=False) -> dict:
+    """Look up to `attempts` times, `wait_s` apart; the first clean look wins. `repo_private`: True only when GitHub
+    said the repository is private (no quiet-repository reminder then).
     {"rc": 0 or 1, "ok": bool, "title": text, "silenced": text or None, "problems": [...], "notes": [...],
     "held": [soft findings that did not fail this run], "attempts": n}."""
     problems, notes, held, n = [], [], [], 0
@@ -386,7 +395,7 @@ def run(fetcher=fetch, clock=time.time, sleep=time.sleep, attempts=ATTEMPTS, wai
             for note in notes:
                 if note.startswith("warning: "):
                     out(f"::warning title={TITLE_CDN}::{note[len('warning: '):]}")
-            quiet = repo_quiet_problem(last_commit_epoch, clock())
+            quiet = repo_quiet_problem(last_commit_epoch, clock(), repo_private)
             if quiet:                      # the data host is fine; the probe is about to stop: say so while it can
                 out(f"::error title={TITLE_QUIET}::{quiet}")
                 return {"rc": 1, "ok": False, "title": TITLE_QUIET, "silenced": None, "problems": [quiet],
@@ -436,8 +445,10 @@ def main(argv=None, **run_kw) -> int:
         last_commit = int(os.environ.get("PROBE_LAST_COMMIT_EPOCH", ""))
     except ValueError:
         last_commit = None
+    # only a clear "true" counts: an empty or odd value (GitHub did not answer) keeps the reminder
+    private = os.environ.get("PROBE_REPO_PRIVATE", "").strip().lower() == "true"
     result = run(attempts=1 if args.once or test_alert else ATTEMPTS, maintenance=load_maintenance(),
-                 last_commit_epoch=last_commit, **run_kw)
+                 last_commit_epoch=last_commit, repo_private=private, **run_kw)
     if test_alert:
         text = "test alert asked by hand: this run fails on purpose, whatever the data host is doing"
         run_kw.get("out", print)(f"::error title={TITLE_TEST}::{text}")
