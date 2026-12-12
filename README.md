@@ -15,8 +15,8 @@ that the repository can be public. Keep it so while it is private too: it may be
 (`agent/launcher.py` and `agent/app.metroline.ops.plist` are deleted). Now:
 
 1. The dev side commits here as usual. A push runs nothing on the server. (The only GitHub Actions workflow of
-   this repository, [the external probe](#the-external-probe), runs on GitHub's side and only reads this repository
-   and two public addresses.)
+   this repository, [the external probe](#the-external-probe), runs on GitHub's side: it reads this repository,
+   asks GitHub's API whether the repository is private, and reads two public addresses. Nothing else.)
 2. It deploys a commit with `deploy-dati.sh` (part of the server kit in the app repository): tests first, then a
    `git archive` of that commit unpacked over ssh into a new, read-only release on the server
    (`~/mtld/releases/<date>-<time>-<sha7>`), a Python 3.11 environment built for the hash of
@@ -213,8 +213,8 @@ file it read for up to 7 days, a forced update included: one more reason to read
 
 The data host is one home server: when it goes down, nothing on it can tell anyone. So
 `.github/workflows/probe.yml` runs `probe/check.py` on a GitHub-hosted runner every 30 minutes (and on demand:
-Actions › probe › Run workflow, or `gh workflow run probe.yml`). It reads two public addresses and **fails** when,
-at every one of 5 looks a minute apart:
+Actions › probe › Run workflow, or `gh workflow run probe.yml`). The script reads two public addresses and **fails**
+when, at every one of 5 looks a minute apart:
 
 * the status page (`/demand/_ops/status.json`) does not answer `200` with JSON: unreachable, a CDN error such as
   `530`, a challenge page;
@@ -288,8 +288,10 @@ The log of a good first step ends with `Repository private: true` or `false` (`u
 **Silence it during planned maintenance.** Add a window to `probe/maintenance.json`, for example
 `{"from": "2027-01-20T07:00:00Z", "until": "2027-01-20T11:00:00Z", "note": "system update"}` inside `windows`,
 commit and push (no deploy: the next run reads it; the file can be edited from a phone on github.com). Times are UTC
-and a window lasts at most 7 days. During a window the probe keeps looking and prints what it finds as a warning,
-but the run stays green. The window ends on its own, so the alert cannot stay off by oversight.
+and a window lasts at most 7 days. During a window the probe keeps running and prints what it finds as a warning,
+but the run stays green. A run that starts inside a window looks only once, without the waits: it cannot alert
+anyway, and in a private repository it then costs about 1 minute instead of about 5 (see "Limits"). The window ends
+on its own, so the alert cannot stay off by oversight.
 `python3 -m pytest -q tests/test_probe.py` checks the file. Use a window also when the e-mails of a fault you
 already know about are in the way.
 
@@ -319,17 +321,21 @@ disabled: `gh workflow enable probe.yml`.
   minutes in a 31-day month. A run while the host is down looks for 4 minutes and is billed about 5, so a host
   that stays down uses up the remaining 500 minutes or so in two to three days. Every 15 minutes (about 2,980 a month)
   would not fit at all: that is why the probe runs every 30. When the allowance is used up and the account has no
-  payment method, GitHub blocks the runs until the next billing month: **the probe stops.** Check the usage at
-  github.com/settings/billing (Actions); GitHub can also e-mail at 90 % and 100 % of the allowance. A payment
-  method with a budget lets the runs go on at $0.006 a minute. None of this applies to a public repository.
-* In a public repository GitHub turns off the scheduled workflows after 60 days without activity; a private
-  repository keeps them. The probe watches this itself: from the 50th day without a commit the runs that start
-  between 08:00 and 09:00 UTC (two a day) fail with "this repository has had no commit for N days".
-  `git commit --allow-empty -m "Keep the probe scheduled" && git push` resets the clock. If the schedule was turned
-  off anyway: Actions › probe › Enable workflow. At each run the fetch step asks GitHub whether the repository is
-  private (`PROBE_REPO_PRIVATE`): if it is, there is no reminder. If GitHub does not say (`unknown`), the reminder
-  stays on: at worst a needless e-mail or two a day after 50 quiet days, rather than a probe that GitHub switched
-  off without a word.
+  payment method, GitHub blocks the runs until the next billing month: **the probe stops**, and stays stopped after
+  the host is back. Check the usage at github.com/settings/billing (Actions); GitHub can also e-mail at 90 % and
+  100 % of the allowance. A payment method with a budget lets the runs go on at $0.006 a minute. If the host will
+  stay down for more than a day (a known fault that takes days to fix), open a maintenance window for it: the runs
+  then cost about 1 minute each, as when the host is healthy, at the price of no e-mail until the window ends. None
+  of this applies to a public repository.
+* In a public repository GitHub turns off the scheduled workflows after 60 days without activity. Its
+  documentation states this rule for public repositories only, so the probe takes it that a private repository
+  keeps them (the check of scheduled runs above would show it if not). The probe watches this itself: from the 50th
+  day without a commit the runs that start between 08:00 and 09:00 UTC (two a day) fail with "this repository has
+  had no commit for N days". `git commit --allow-empty -m "Keep the probe scheduled" && git push` resets the clock.
+  If the schedule was turned off anyway: Actions › probe › Enable workflow. At each run the fetch step asks GitHub
+  whether the repository is private (`PROBE_REPO_PRIVATE`): if it is, there is no reminder. If GitHub does not say
+  (`unknown`), the reminder stays on: at worst a needless e-mail or two a day after 50 quiet days, rather than a
+  probe that GitHub switched off without a word.
 * A heavy job that the guard never lets start keeps the state of its last run: `ok` if that run was good, however
   long ago. The probe does not see that; the fleet counts in the status page (`cities`) do.
 * It watches the data host only, and says that something is wrong, not why.
@@ -626,15 +632,18 @@ that is `ko`, a job paused for more than 48 hours; without a time in the status,
 address the apps ask for (nothing usable, an older file after the 10 minutes it is allowed), a CDN that
 rewrites the five-minute header or keeps a copy longer (a warning, a failure once switched on), the 30-minute
 heartbeat limit,
-maintenance windows (open, over, not yet, longer than 7 days, malformed: only an open valid one silences), the
+maintenance windows (open, over, not yet, longer than 7 days, malformed: only an open valid one silences; a run
+that starts in one looks once and stays silenced), the
 reminder about a quiet repository (every run of its hour; none when the workflow says the repository is private,
 kept when it cannot tell), the test alert, the run summary, the HTTP client against
 a local server (fresh query string or the exact address, the `Age` header, browser User-Agent, no redirect
 followed, a bounded read) and that the probe reads public addresses only. `tests/test_probe_workflow.py`: the
 workflow file (every 30 minutes, within GitHub Free's minutes; `contents: read` only; the token in the fetch step
-only, never printed or stored; no secret, no third-party action) and the fetch script itself, run with stand-ins
-for `git`, `curl` and `base64` (where the token goes, what reaches `GITHUB_ENV` for each answer from GitHub) and
-read back by a real `git` (the header goes to this server only).
+only, never printed or stored; nothing else in the steps' `env`; no expression in a script, not even in a shell
+comment; no secret, no third-party action; nothing that keeps a failed check from failing the run) and the fetch
+script itself, run with stand-ins for `git`, `curl` and `base64` (where the token goes, what reaches `GITHUB_ENV`
+for each answer from GitHub, no other variable in their environment) and read back by a real `git` (the header
+goes to this server only).
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use
