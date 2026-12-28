@@ -287,3 +287,25 @@ def test_source_strings_give_the_size_back():
     assert R.facts_from_source({"source": "beds", "visitorsPerDay": 15012})["beds"] == 2502
     assert R.facts_from_source({"source": "default airport (IATA, no count)", "visitorsPerDay": 8000})["iata"]
     assert R.facts_from_source({"source": "default (multi-site)", "visitorsPerDay": 4000, "merged": 1})["members"] == 3
+
+
+def test_overrides_by_osm_id_and_by_item_at_any_distance_are_applied_once(served):
+    """The curated SETs of the hub file: an osmId override on a served POI without an item, a matchBy-wikidata one
+    that must not land on a namesake, and a positioned override whose item is already served 3 km from its point."""
+    ovs = OVERRIDES + [
+        {"city": "beta", "name": "Rakovica", "osmId": "node/2", "matchBy": "osmId", "visitorsPerDay": 41000},
+        {"city": "beta", "name": "Novi Beograd", "wikidata": "Q99", "matchBy": "wikidata", "visitorsPerDay": 77000},
+        {"city": "beta", "name": "Beograd Nikola Tesla", "wikidata": "Q4", "type": "airport", "lat": 44.85,
+         "lon": 20.31, "visitorsPerDay": 15000}]
+    (served / "overrides.json").write_text(json.dumps(ovs))
+    assert run(served) == 0
+    doc = read_gz(served / "demand" / "poi_beta.json.gz")
+    by = {p["id"]: p for p in doc["pois"]}
+    assert by["node/2"]["visitorsPerDay"] == 41000 and by["node/2"]["source"] == "override"
+    assert by["node/3"]["visitorsPerDay"] == 10000                              # its own figure: Q99 is not it
+    assert by["way/8"]["visitorsPerDay"] == 15000 and by["way/8"]["name"] == "Beograd Nikola Tesla"
+    assert not any(p["id"].startswith("override/beta-beograd") for p in doc["pois"])
+    rep = json.loads((served / "work" / "report.json").read_text())["cities"]["beta"]
+    assert rep["unmatchedOverrides"] == ["Nowhere Station", "Novi Beograd"]
+    assert run(served, "--force", "--work", str(served / "again")) == 0           # idempotent with them too
+    assert json.loads((served / "again" / "report.json").read_text())["summary"]["written"] == 0

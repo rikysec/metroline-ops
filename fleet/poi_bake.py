@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -1120,16 +1121,26 @@ def place_airports(raws, terminals, city):
 
 
 # ---------------------------------------------------------------------------------------------- overrides (A7)
-# poi_overrides.json: hand-curated figures for hubs Wikidata leaves blank. Each entry: city, name, aliases, and
-# optionally wikidata, type, lat/lon, ifNoWikidata, note. An override applies only inside its own city's bbox (a
-# Torino QID gave a Belgrade station Porta Susa's 60 000). It matches a place of its type by Wikidata item, else by
-# name or alias; one with lat/lon matches only within 1.5 km of its point (also when one name contains the other) and,
-# when nothing matches, is ADDED as a POI of its own (id override/<slug>), so a renamed OSM station can no longer
-# silently lose a curated hub. ifNoWikidata: only when the place has no Wikidata figure. Overrides of the baked city
-# that match nothing are logged and returned (bake()['unmatchedOverrides']).
+# poi_overrides.json: hand-curated figures for hubs Wikidata leaves blank or gets wrong. Each entry: city, name,
+# visitorsPerDay, and optionally aliases, wikidata, osmId, matchBy, type, lat/lon, ifNoWikidata, and the source notes
+# (OVERRIDE_KEYS). An override applies in its own city's file, and in another city's file only to a place inside its
+# own city's bbox (a Torino QID gave a Belgrade station Porta Susa's 60 000; Saitama's Ōmiya is also in Tokyo's file).
+# It matches a place of its type by Wikidata item or OSM id wherever the bake puts it (an airport sits at its
+# terminal, kilometres from the curated point), else by name or alias; matchBy "wikidata", "osmId" or "name" allows
+# only that key (two 大阪梅田 share a name). One with lat/lon matches by name only within 1.5 km of its point (also when
+# one name contains the other) and, when nothing matches, is ADDED as a POI of its own (id override/<city>-<slug>),
+# unless a POI of its type with its item is already there, so a renamed OSM station can no longer silently lose a
+# curated hub and a found one is never counted twice. ifNoWikidata: only when the place has no Wikidata figure.
+# Overrides of the baked city that match nothing are logged and returned (bake()['unmatchedOverrides']).
 OVERRIDE_POINT_M = 1500
 OVERRIDE_BBOX_MARGIN = 0.02     # degrees around the city's bbox
 STADIUM_WORDS = re.compile(r"stadi|stadium|arena|\bpala|palasport|velodrom|coliseum|estadio|stade\b")
+OVERRIDE_MATCH_BY = ("wikidata", "osmId", "name")
+OVERRIDE_KEYS = {"city", "name", "visitorsPerDay", "aliases", "wikidata", "osmId", "matchBy", "type", "lat", "lon",
+                 "ifNoWikidata", "action", "note",
+                 # provenance, never read by the bake
+                 "source", "sourceName", "year", "period", "yearNote", "basis", "arithmetic", "entriesPerDay",
+                 "confidence", "alsoIn", "coordSources", "curated"}
 
 
 def override_type(o):
@@ -1142,27 +1153,100 @@ def prepare_overrides(overrides):
         if not isinstance(o, dict) or not o.get("city") or o.get("visitorsPerDay") is None or not o.get("name"):
             continue
         names = {norm_name(n) for n in [o["name"]] + list(o.get("aliases") or []) if n and norm_name(n)}
-        out.append(dict(o, _i=i, _names=names, _type=override_type(o),
+        osm = o.get("osmId")
+        out.append(dict(o, _i=i, _names=names, _type=override_type(o), _by=o.get("matchBy"),
+                        _osm=set(osm if isinstance(osm, list) else [osm]) if osm else set(),
                         _pt=(float(o["lat"]), float(o["lon"])) if o.get("lat") is not None and o.get("lon") is not None else None))
     return out
 
 
+def validate_overrides(overrides, cities):
+    """Problems of an override list (empty = valid). cities = {id: city entry with bbox[, lat, lon, radiusKm]}."""
+    problems = []
+    seen = {}
+    for i, o in enumerate(overrides):
+        def bad(msg):
+            problems.append(f"#{i} {o.get('city') if isinstance(o, dict) else ''} {o.get('name') if isinstance(o, dict) else ''}: {msg}")
+        if not isinstance(o, dict):
+            bad("not an object")
+            continue
+        extra = set(o) - OVERRIDE_KEYS
+        if extra:
+            bad(f"unknown keys {sorted(extra)}")
+        if o.get("city") not in cities:
+            bad("city not in the fleet catalogue")
+        if not isinstance(o.get("name"), str) or not o["name"].strip():
+            bad("no name")
+        v = o.get("visitorsPerDay")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < MIN_VISITORS or v > MEGA_HUB_CEILING:
+            bad(f"visitorsPerDay {v!r} outside {MIN_VISITORS}..{MEGA_HUB_CEILING}")
+        if not isinstance(o.get("aliases", []), list) or not all(isinstance(a, str) and a for a in o.get("aliases", [])):
+            bad("aliases must be a list of names")
+        if o.get("wikidata") is not None and not re.fullmatch(r"Q\d+", str(o["wikidata"])):
+            bad(f"wikidata {o['wikidata']!r}")
+        if o.get("osmId") is not None and not re.fullmatch(r"(node|way|relation)/\d+", str(o["osmId"])):
+            bad(f"osmId {o['osmId']!r}")
+        by = o.get("matchBy")
+        if by is not None and (by not in OVERRIDE_MATCH_BY or (by in ("wikidata", "osmId") and not o.get(by))):
+            bad(f"matchBy {by!r} without its key")
+        if o.get("type") is not None and o["type"] not in PROFILE:
+            bad(f"type {o['type']!r}")
+        if o.get("action") not in (None, "set", "add"):
+            bad(f"action {o['action']!r}")
+        has_pt = o.get("lat") is not None or o.get("lon") is not None
+        if o.get("action") == "add" and not has_pt:
+            bad("an added POI needs lat and lon")
+        if has_pt:
+            try:
+                lat, lon = float(o["lat"]), float(o["lon"])
+                box = airport_box(cities[o["city"]]) or cities[o["city"]]["bbox"]
+                m = OVERRIDE_BBOX_MARGIN
+                if not (box[0] - m <= lat <= box[2] + m and box[1] - m <= lon <= box[3] + m):
+                    bad(f"point {lat},{lon} outside the city's reach")
+            except (KeyError, TypeError, ValueError):
+                bad("lat and lon must both be numbers")
+        if o.get("ifNoWikidata") is not None and not isinstance(o["ifNoWikidata"], bool):
+            bad("ifNoWikidata must be true or false")
+        ty = override_type(o)
+        by_name = by in (None, "name")       # a name that is not a key may repeat (the two 大阪梅田)
+        for key in ([("wikidata", ty, o["wikidata"])] if o.get("wikidata") else []) + \
+                   ([("osmId", ty, o["osmId"])] if o.get("osmId") else []) + \
+                   [("name", ty, norm_name(n)) for n in [o.get("name") or ""] + list(o.get("aliases") or [])
+                    if by_name and isinstance(n, str) and norm_name(n)]:
+            k = (o.get("city"),) + key
+            if k in seen and seen[k] != i:
+                bad(f"same {key[0]} as #{seen[k]}")
+            seen.setdefault(k, i)
+    return problems
+
+
 def override_in_scope(o, lat, lon, cid, city_bboxes):
+    """Its own city's file, whatever the position (an airport of the radius box); another city's file only inside the
+    override's city bbox (the same station in two overlapping city files)."""
+    if o["city"] == cid:
+        return True
     bb = (city_bboxes or {}).get(o["city"])
     if bb:
         m = OVERRIDE_BBOX_MARGIN
         return bb[0] - m <= lat <= bb[2] + m and bb[1] - m <= lon <= bb[3] + m
-    return o["city"] == cid
+    return False
 
 
-def match_override(ovs, ty, names, qid, lat, lon, cid, city_bboxes):
-    """The override for a place (its type, its names, its item, its position), or None. Item first, then names."""
-    cand = [o for o in ovs if o["_type"] == ty and override_in_scope(o, lat, lon, cid, city_bboxes)
-            and (o["_pt"] is None or meters(o["_pt"], (lat, lon)) <= OVERRIDE_POINT_M)]
+def match_override(ovs, ty, names, qid, lat, lon, cid, city_bboxes, ids=()):
+    """The override for a place (its type, its names, its item, its OSM ids, its position), or None. The item first,
+    then the OSM id (both without a distance limit), then the names."""
+    scope = [o for o in ovs if o["_type"] == ty and override_in_scope(o, lat, lon, cid, city_bboxes)]
     if qid:
-        for o in cand:
-            if o.get("wikidata") == qid:
+        for o in scope:
+            if o.get("wikidata") == qid and o["_by"] in (None, "wikidata"):
                 return o
+    ids = set(ids or ())
+    if ids:
+        for o in scope:
+            if o["_osm"] & ids and o["_by"] in (None, "osmId"):
+                return o
+    cand = [o for o in scope if o["_by"] in (None, "name")
+            and (o["_pt"] is None or meters(o["_pt"], (lat, lon)) <= OVERRIDE_POINT_M)]
     nn = {norm_name(n) for n in names if n and norm_name(n)}
     for o in cand:
         if nn & o["_names"]:
@@ -1173,8 +1257,43 @@ def match_override(ovs, ty, names, qid, lat, lon, cid, city_bboxes):
     return None
 
 
+def add_overrides(pois, ovs, cid, matched):
+    """The positioned overrides of city `cid` that matched nothing, added to `pois` (a new list) unless a POI of their
+    type with their item, or their id, is already there. Returns (pois, added POIs, unmatched names)."""
+    out = list(pois)
+    present = {(p["type"], p.get("wikidata")) for p in out if p.get("wikidata")}
+    ids = {p["id"] for p in out}
+    added, unmatched = [], []
+    for o in ovs:
+        if o["city"] != cid or o["_i"] in matched:
+            continue
+        if not o["_pt"]:
+            unmatched.append(o["name"])
+            continue
+        a = added_override_poi(o)
+        if a["id"] in ids or (a["wikidata"] and (a["type"], a["wikidata"]) in present):
+            print(f"  override not added, already there: {o['name']} ({a['wikidata'] or a['id']})")
+            continue
+        out.append(a)
+        added.append(a)
+        ids.add(a["id"])
+        if a["wikidata"]:
+            present.add((a["type"], a["wikidata"]))
+    return out, added, unmatched
+
+
+def check_unique_ids(pois, cid):
+    seen = set()
+    for p in pois:
+        if p["id"] in seen:
+            raise RuntimeError(f"{cid}: two POIs share the id {p['id']}")
+        seen.add(p["id"])
+
+
 def added_override_poi(o):
-    slug = re.sub(r"[^a-z0-9]+", "-", fold(o["name"]).encode("ascii", "ignore").decode()).strip("-") or f"n{o['_i']}"
+    slug = re.sub(r"[^a-z0-9]+", "-", fold(o["name"]).encode("ascii", "ignore").decode()).strip("-")
+    if not slug:   # a name without Latin letters: the item, else a hash of city and name (never the file order)
+        slug = (o.get("wikidata") or "").lower() or hashlib.sha1(f"{o['city']}|{o['name']}".encode("utf-8")).hexdigest()[:10]
     v = int(round(float(o["visitorsPerDay"])))
     ty = o["_type"]
     return dict(id=f"override/{o['city']}-{slug}", type=ty, name=o["name"], lat=round(o["_pt"][0], 6),
@@ -1459,7 +1578,7 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         if ty in ("university", "hospital") and len(g["members"]) > 1:
             name = min((m["name"] for m in g["members"]), key=lambda n: (len(institution_key(n)), len(n)))
         ov = match_override(ovs, ty, [name] + [m["name"] for m in g["members"]], g["wd"], g["lat"], g["lon"], cid,
-                            city_bboxes)
+                            city_bboxes, ids=[m["id"] for m in g["members"]])
         if ov is not None:
             matched.add(ov["_i"])
             if ov.get("ifNoWikidata") and wd_figure(ty, w, g["wd"], name, {})[0] is not None:
@@ -1502,18 +1621,13 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
                 continue
             seen_ov.add(key)
         deduped.append(p)
-    unmatched = []
-    for o in ovs:
-        if o["city"] != cid or o["_i"] in matched:
-            continue
-        if o["_pt"]:
-            deduped.append(added_override_poi(o))
-            print(f"  override added (no OSM match): {o['name']} {o['visitorsPerDay']}/day")
-        else:
-            unmatched.append(o["name"])
+    deduped, added, unmatched = add_overrides(deduped, ovs, cid, matched)
+    for a in added:
+        print(f"  override added (no OSM match): {a['name']} {a['visitorsPerDay']}/day")
     if unmatched:
         print(f"  OVERRIDES THAT MATCH NOTHING ({len(unmatched)}): " + ", ".join(unmatched))
     pois = dedupe_malls(dedupe_stations(absorb_faculties(deduped)))
+    check_unique_ids(pois, cid)
     for p in pois:
         p.pop("_key", None)
     pois.sort(key=lambda p: -p["visitorsPerDay"])

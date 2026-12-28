@@ -672,6 +672,80 @@ def test_the_same_station_mapped_twice_is_one_poi(tmp_path):
     assert sorted(p["name"] for p in doc["pois"]) == ["London Paddington", "Paddington Basin"]
 
 
+def test_an_item_matches_at_any_distance_and_a_found_place_is_never_added_twice(tmp_path):
+    """Soekarno-Hatta: the bake now finds the relation (its item, no iata) and anchors it 2.3 km from the curated
+    point, outside the city's bbox but inside its radius. The positioned override must SET it, not ADD a second one."""
+    jakarta = {"id": "jakarta", "bbox": [-6.40, 106.70, -6.05, 107.00], "lat": -6.2, "lon": 106.85, "radiusKm": 30}
+    els = [rel(30, "Bandar Udara Internasional Soekarno-Hatta", -6.1556, 106.6209, -6.0956, 106.6909,
+               aeroway="aerodrome", wikidata="Q749497")]
+    wd = {"Q749497": wd_entry(stmt("P3872", 54_809_500, "2024-01-01"), p31=["Q644371"])}
+    ov = [{"city": "jakarta", "name": "Bandar Udara Internasional Soekarno-Hatta", "wikidata": "Q749497",
+           "type": "airport", "lat": -6.1100, "lon": 106.6700, "visitorsPerDay": 150163},
+          {"city": "jakarta", "name": "Soekarno-Hatta (old entry)", "wikidata": "Q749497", "type": "airport",
+           "lat": -6.12, "lon": 106.66, "visitorsPerDay": 99999}]
+    r, doc = bake_fixture(tmp_path, els, wd, city=jakarta, overrides=ov)
+    [p] = doc["pois"]
+    assert (p["id"], p["visitorsPerDay"], p["source"]) == ("relation/30", 150163, "override")
+    # nothing found: the first positioned entry is added once, the second with the same item is not
+    r, doc = bake_fixture(tmp_path, [], city=jakarta, overrides=ov)
+    assert [(p["id"], p["visitorsPerDay"]) for p in doc["pois"]] == [
+        ("override/jakarta-bandar-udara-internasional-soekarno-hatta", 150163)]
+
+
+def test_match_by_restricts_the_key_and_osm_ids_match_any_member(tmp_path):
+    osaka = {"id": "osaka", "bbox": [44.9, 6.9, 45.2, 7.2]}
+    els = [node(1, "大阪梅田", railway="station", wikidata="Q1"),                       # Hankyu
+           node(2, "大阪梅田", lat=45.005, railway="station", wikidata="Q2"),          # Hanshin, 560 m away
+           node(3, "서울", lat=45.05, railway="station"),                             # the city's name, no item
+           node(4, "서울", lat=45.1, railway="station")]                              # another station of that name
+    ov = [{"city": "osaka", "name": "大阪梅田", "wikidata": "Q1", "matchBy": "wikidata", "visitorsPerDay": 451568},
+          {"city": "osaka", "name": "大阪梅田", "wikidata": "Q2", "matchBy": "wikidata", "visitorsPerDay": 99000},
+          {"city": "osaka", "name": "서울", "osmId": "node/3", "matchBy": "osmId", "visitorsPerDay": 380000}]
+    r, doc = bake_fixture(tmp_path, els, city=osaka, overrides=ov)
+    by = {p["id"]: p["visitorsPerDay"] for p in doc["pois"]}
+    assert by == {"node/1": 451568, "node/2": 99000, "node/3": 380000, "node/4": 3000}
+    assert r["unmatchedOverrides"] == []
+    o = B.prepare_overrides(ov)
+    assert B.match_override(o, "rail_station", ["大阪梅田"], None, 45.0, 7.0, "osaka", None) is None   # no name match
+    assert B.match_override(o, "rail_station", ["x"], None, 45.0, 7.0, "osaka", None, ids=["way/9", "node/3"]) is o[2]
+
+
+def test_an_added_poi_id_does_not_depend_on_the_file_order():
+    a = {"city": "tokyo", "name": "新宿", "type": "rail_station", "lat": 35.69, "lon": 139.70, "visitorsPerDay": 5000}
+    b = dict(a, name="池袋", wikidata="Q801658")
+    first = [B.added_override_poi(o)["id"] for o in B.prepare_overrides([a, b])]
+    second = [B.added_override_poi(o)["id"] for o in B.prepare_overrides([b, a])][::-1]
+    assert first == second and first[1] == "override/tokyo-q801658" and not first[0].endswith("-n0")
+    with pytest.raises(RuntimeError, match="share the id"):
+        B.check_unique_ids([{"id": "x"}, {"id": "x"}], "tokyo")
+
+
+def test_override_entries_are_validated():
+    cities = {"paris": {"id": "paris", "bbox": [48.8, 2.2, 48.9, 2.45], "lat": 48.85, "lon": 2.35, "radiusKm": 20}}
+    good = {"city": "paris", "name": "Gare du Nord", "wikidata": "Q745942", "matchBy": "wikidata",
+            "visitorsPerDay": 700000, "source": "https://example.org", "year": 2024}
+    assert B.validate_overrides([good], cities) == []
+    bad = [dict(good, city="lutece"), dict(good, wikidta="Q1", wikidata="Q2"), dict(good, visitorsPerDay="lots",
+           wikidata="Q3"), dict(good, matchBy="osmId", wikidata="Q4"), dict(good, action="add", wikidata="Q5"),
+           dict(good, lat=40.0, lon=2.3, wikidata="Q6"), dict(good, type="castle", wikidata="Q7"), dict(good)]
+    problems = B.validate_overrides([good] + bad, cities)
+    for i, word in enumerate(["catalogue", "unknown keys", "visitorsPerDay", "matchBy", "needs lat", "reach", "type",
+                              "same wikidata"], start=1):
+        assert any(x.startswith(f"#{i} ") and word in x for x in problems), (i, word, problems)
+
+
+def test_every_shipped_override_is_valid_and_names_a_fleet_city():
+    with open(os.path.join(ROOT, "fleet", "poi_overrides.json")) as f:
+        raw = json.load(f)
+    with open(os.path.join(ROOT, "fleet", "cities_top1000.json")) as f:
+        cities = {c["id"]: c for c in json.load(f)["cities"]}
+    assert isinstance(raw, list) and raw
+    assert B.validate_overrides(raw, cities) == []
+    assert len(B.prepare_overrides(raw)) == len(raw)
+    ids = [B.added_override_poi(o)["id"] for o in B.prepare_overrides(raw) if o["_pt"]]
+    assert len(ids) == len(set(ids))
+
+
 def test_the_shipped_overrides_are_well_formed_and_the_dead_ones_match_again():
     with open(os.path.join(ROOT, "fleet", "poi_overrides.json")) as f:
         raw = json.load(f)

@@ -168,7 +168,7 @@ def rescore_doc(doc, entry, rows, overrides, network, city_bboxes, today=None):
         # the name an override of ANOTHER city gave this place (Belgrade's "Torino Porta Susa")
         foreign = old_src.startswith("override") and any(
             B.norm_name(name) in o["_names"] and o["city"] != cid for o in overrides)
-        ov = B.match_override(overrides, ty, names, qid, p["lat"], p["lon"], cid, city_bboxes)
+        ov = B.match_override(overrides, ty, names, qid, p["lat"], p["lon"], cid, city_bboxes, ids=[p.get("id")])
         if ov is not None:
             matched.add(ov["_i"])
             if ov.get("ifNoWikidata") and B.wd_figure(ty, f, qid, name, {})[0] is not None:
@@ -231,12 +231,8 @@ def rescore_doc(doc, entry, rows, overrides, network, city_bboxes, today=None):
                 continue
             seen.add(k)
         deduped.append(p)
-    added = []
-    for o in overrides:
-        if o["city"] == cid and o["_i"] not in matched and o["_pt"]:
-            a = B.added_override_poi(o)
-            deduped.append(a)
-            added.append({"id": a["id"], "name": a["name"], "visitorsPerDay": a["visitorsPerDay"]})
+    deduped, new_pois, unmatched = B.add_overrides(deduped, overrides, cid, matched)
+    added = [{"id": a["id"], "name": a["name"], "visitorsPerDay": a["visitorsPerDay"]} for a in new_pois]
     before_ids = {p["id"] for p in deduped}
     pois = B.dedupe_malls(B.dedupe_stations(B.absorb_faculties(deduped)))
     after_ids = {p["id"] for p in pois}
@@ -246,7 +242,7 @@ def rescore_doc(doc, entry, rows, overrides, network, city_bboxes, today=None):
     for p in pois:
         p.pop("_key", None)
     pois.sort(key=lambda p: (-p["visitorsPerDay"], p["id"]))
-    unmatched = [o["name"] for o in overrides if o["city"] == cid and o["_i"] not in matched and not o["_pt"]]
+    B.check_unique_ids(pois, cid)
 
     new = {k: v for k, v in doc.items() if k != "pois"}
     new.update(cityId=cid, generated=str(today), schemaVersion=1, rules=B.RULES_VERSION,
