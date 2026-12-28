@@ -198,7 +198,7 @@ def rescore_doc(doc, entry, rows, overrides, network, city_bboxes, today=None):
                         ("students", "default (open university)", "default (no student count)")):
                     # the enrolment no longer applies (open university, or no figure left): the served file has no
                     # footprint to fall back on, the small-campus figure stands in until the next bake
-                    kind = B.university_kind(name, f, qid)
+                    kind = B.university_kind(name, f, qid, g.get("area"))
                     visitors = float(B.SMALL_CAMPUS_CAP)
                     src = "default (open university)" if kind == "open" else "default (no student count)"
         if visitors is None:
@@ -211,7 +211,8 @@ def rescore_doc(doc, entry, rows, overrides, network, city_bboxes, today=None):
         if src == old_src and abs(v - (p.get("visitorsPerDay") or 0)) <= 1:
             v = p["visitorsPerDay"]       # the same rule on a size rounded in the source string: no change
         if f.get("closed"):
-            B._flag(ctx, shown, qid, "closed", f["closed"], "Wikidata figures not used")
+            B._flag(ctx, shown, qid, "closed", f["closed"],
+                    "Wikidata figures not used (an open place with a closed item: check its OSM wikidata tag)")
         n = dict(p, name=shown, visitorsPerDay=v, tier=B.tier_of(v), source=src, profile=B.PROFILE[ty])
         n.pop("names", None)
         loc = B.localized_names(shown, None, f.get("labels"), country)

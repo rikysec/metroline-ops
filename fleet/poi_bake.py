@@ -23,8 +23,9 @@ of 28 December 2026, `rules` in every file):
     seaplane bases, general aviation and closed fields dropped, each element on its own before it can be merged with
     the civil airport sharing its IATA code; without a count 8 000/day (international) or 2 000, also when the only
     count is from 2020 or 2021 and smaller;
-  • universities: students × 0.7 (shared across the sites of an item, 40 000 at most per POI), never for open or
-    distance universities; farms, observatories and research institutes are not campuses; academies capped at 4 000;
+  • universities: students × 0.7 (shared across the sites of an item, 40 000 at most per POI, 4 000 per site of a
+    network), never for open or distance universities; farms, observatories and research institutes are not
+    campuses; military, police, arts and sports academies, and small academies, capped at 4 000;
   • stadiums ≥ 10 000 seats at 0.09 × capacity; conference centres only with a capacity or a visitor count; malls
     with a footprint ≥ 10 000 m² (deduplicated, airport terminals out); hospitals with beds or a footprint ≥ 5 000 m²;
   • places under construction, planned or closed (OSM lifecycle tags, names in several languages) are dropped;
@@ -900,19 +901,32 @@ FIELD_SITE_NAME = re.compile(   # farms, experimental stations, observatories: n
     r"|rasathane|arboretum|\bأرض\b")
 RESEARCH_NAME = re.compile(
     r"research (?:centre|center|institute|station|park)|forschungs|institut de recherche|centre de recherche"
-    r"|centro de investigaci|centro di ricerca|研究所|研究院|研究中心|科学院|научно-исследовательск|\bнии\b|\bран\b")
+    r"|centro de investigaci|centro di ricerca|研究所|研究院|研究中心|科学院|научно-исследовательск|\bнии\b|\bран\b"
+    r"|academy of sciences|akademie der wissenschaften|academie des sciences|accademia (?:nazionale )?dei lincei"
+    r"|академия наук|akademia nauk|akademie ved|academia de ciencias")
 TEACHING_NAME = re.compile(
     r"universit|universidad|universidade|universita|universite|university|大学|大學|college|колледж|университет"
     r"|universitesi|docencia|school|escuela|ecole|scuola|faculty|facultad|facolta|faculte|(?<!科)学院|대학")
-ACADEMY_NAME = re.compile(
-    r"academy|akademie|academia|academie|accademia|академия|akademi|академія|أكاديمية|اکادمی|military|militar"
-    r"|военн|陆军|海军|空军|国防|防衛大学|사관학교|군사|حربية|عسكرية|سپاه")
+# An academy is capped low when it trains soldiers, police, artists or athletes (small cohorts on a big ground: 육군사관학교
+# has 121 ha), or when it is a small "academy" of any kind. A big academy without such a word is a university
+# (РАНХиГС, AGH Kraków): the area rule applies.
+SPECIAL_ACADEMY_NAME = re.compile(
+    r"military|militar|militaire|militare|военн|陆军|海军|空军|国防|防衛大学|사관학교|군사|حربية|عسكرية|سپاه"
+    r"|police|polizei|polizia|policia|politie|полиц|gendarm|жандарм|гражданской защиты|civil (?:defen[cs]e|protection)"
+    r"|fine arts|belle arti|beaux-arts|bellas artes|kunstakademie|художеств|\bmusic|musik|musica|музык|conservator"
+    r"|консерватор|ballet|балет|theat|театр|\bdance|tanzakademie|tanzhochschule|danza|\bsport|спорт|физической культуры"
+    r"|физкульт")
+ACADEMY_NAME = re.compile(r"academy|akademie|academia|academie|accademia|академия|akademi|академія|أكاديمية|اکادمی")
+ACADEMY_AREA_M2 = 100_000      # an "academy" with at least this footprint (bounds × ratio) is scored as a campus
 
 
-def university_kind(name, f, qid):
+UNIVERSITY_WORD = re.compile(r"universit|大学|大學|университет")
+
+
+def university_kind(name, f, qid, area=None):
     """'open' (open or distance university: its enrolment is national), 'field' (farm, observatory, experimental
-    station), 'research' (a research institute that does not teach), 'academy' (academy or military school without a
-    student count: capped low) or 'campus'."""
+    station), 'research' (a research institute that does not teach), 'academy' (a military, police, arts or sports
+    academy, or a small academy, without a student count: capped low) or 'campus'. area = the footprint in m²."""
     p31 = (f or {}).get("p31") or set()
     if qid in OPEN_UNIVERSITY_QIDS or p31 & OPEN_UNIVERSITY_P31 or name_matches(OPEN_UNIVERSITY_NAME, name):
         return "open"
@@ -920,8 +934,11 @@ def university_kind(name, f, qid):
         return "field"
     if name_matches(RESEARCH_NAME, name) and not name_matches(TEACHING_NAME, name):
         return "research"
-    if name_matches(ACADEMY_NAME, name) and not name_matches(re.compile(r"universit|大学|大學|университет"), name):
-        return "academy"
+    if not name_matches(UNIVERSITY_WORD, name):
+        if name_matches(SPECIAL_ACADEMY_NAME, name):
+            return "academy"
+        if name_matches(ACADEMY_NAME, name) and (area or 0) < ACADEMY_AREA_M2:
+            return "academy"
     return "campus"
 
 
@@ -973,12 +990,17 @@ def score_place(ty, name, g, f, qid, ctx):
             return cap * CONFERENCE_FACTOR, f"capacity {cap:.0f}"
         return None, "conference centre without a capacity"
     if ty == "university":
-        kind = university_kind(name, f, qid)
+        kind = university_kind(name, f, qid, g.get("area"))
         st = None if kind == "open" else wd_size(f, "students", STUDENT_CEILING, name, qid, ctx, clamp=True)
         if st:
             n = site_count(ctx, ty, qid)
-            v = min(st / n * STUDENT_FACTOR, STUDENT_VISITOR_CAP)
-            return v, f"students {st:.0f}" + (f" / {n} sites" if n > 1 else "")
+            # a network (its item in places > 50 km apart) has more campuses than the top-1000 files show (Tecmilenio:
+            # 2 served, about 30 in all): its share per site is capped like a small campus
+            network = bool(qid) and ctx.get("network_sites", {}).get(qid, 1) > 1
+            cap = SMALL_CAMPUS_CAP if network else STUDENT_VISITOR_CAP
+            v = min(st / n * STUDENT_FACTOR, cap)
+            return v, f"students {st:.0f}" + (f" / {n} sites" if n > 1 else "") + \
+                (f" (network, capped {cap})" if network and st / n * STUDENT_FACTOR > cap else "")
         if kind in ("field", "research"):
             return None, "not a teaching campus"
         cap = SMALL_CAMPUS_CAP if kind in ("open", "academy") else AREA_CAP[ty]
@@ -1303,14 +1325,15 @@ def added_override_poi(o):
 
 def dedupe_stations(pois):
     """A station at the default within 300 m of a counted station whose name contains its name, or the reverse
-    ('Paddington' next to 'London Paddington'), is the same station mapped twice."""
+    ('Paddington' next to 'London Paddington'), is the same station mapped twice. Both names need 4 characters:
+    新大久保 (Shin-Ōkubo) contains 大久保 (Ōkubo) and is another station."""
     counted = [p for p in pois if p["type"] == "rail_station" and p["source"] != "default"]
     out = []
     for p in pois:
         if p["type"] == "rail_station" and p["source"] == "default":
             a = norm_name(p["name"])
-            if any(meters((c["lat"], c["lon"]), (p["lat"], p["lon"])) < 300 and len(a) >= 4
-                   and (a in norm_name(c["name"]) or norm_name(c["name"]) in a) for c in counted):
+            if any(meters((c["lat"], c["lon"]), (p["lat"], p["lon"])) < 300 and min(len(a), len(b)) >= 4
+                   and (a in b or b in a) for c in counted for b in [norm_name(c["name"])]):
                 continue
         out.append(p)
     return out
@@ -1598,7 +1621,8 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         if visitors is None:
             dropped[ty] = dropped.get(ty, 0) + 1; continue
         if w.get("closed"):
-            _flag(ctx, name, g["wd"], "closed", w["closed"], "Wikidata figures not used")
+            _flag(ctx, name, g["wd"], "closed", w["closed"],
+                  "Wikidata figures not used (an open place with a closed item: check its OSM wikidata tag)")
         tier = tier_of(visitors)
         shown = (ov.get("name") if ov else None) or name
         name_tags = {}

@@ -586,6 +586,41 @@ def test_an_academy_without_students_is_capped_low(tmp_path):
     assert doc["pois"][0]["visitorsPerDay"] == B.SMALL_CAMPUS_CAP and "academy" in doc["pois"][0]["source"]
 
 
+@pytest.mark.parametrize("name,area_deg,want", [
+    # (name, side of the bounds in degrees: 0.004 ≈ 0.55 × 445 m × 315 m ≈ 77 000 m²; 0.006 ≈ 173 000 m²)
+    ("Российская академия народного хозяйства и государственной службы", 0.006, 12000),   # a big university
+    ("Akademia Górniczo-Hutnicza", 0.006, 12000),
+    ("Pan-American Christian Academy", 0.004, 4000),                                         # a small academy
+    ("Escuela Militar de Ingenieros", 0.006, 4000),                                          # military: always
+    ("육군사관학교", 0.006, 4000),
+    ("NABA – Nuova Accademia di Belle Arti Milano", 0.006, 4000),
+    ("Академия наук", 0.006, None),                                                          # research, not teaching
+])
+def test_only_military_arts_sport_or_small_academies_are_capped(tmp_path, name, area_deg, want):
+    els = [way(1, name, 45.0, 7.0, 45.0 + area_deg, 7.0 + area_deg, amenity="university")]
+    r, doc = bake_fixture(tmp_path, els)
+    assert (doc["pois"][0]["visitorsPerDay"] if doc["pois"] else None) == want
+
+
+def test_a_network_site_is_capped_like_a_small_campus(tmp_path):
+    els = [node(1, "Tecmilenio", amenity="university", wikidata="Q16644552")]
+    wd = {"Q16644552": wd_entry(stmt("P2196", 61522, "2022-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd, network_sites={"Q16644552": 2})
+    p = doc["pois"][0]
+    assert p["visitorsPerDay"] == B.SMALL_CAMPUS_CAP and p["source"] == "students 60000 / 2 sites (network, capped 4000)"
+    r, doc = bake_fixture(tmp_path, els, wd)                                    # one site, no network: the enrolment
+    assert doc["pois"][0]["visitorsPerDay"] == 40000
+
+
+def test_a_longer_station_name_is_not_a_duplicate_of_a_short_one(tmp_path):
+    els = [node(1, "大久保", railway="station", wikidata="Q1"), node(2, "新大久保", lat=45.001, railway="station"),
+           node(3, "Paddington", lat=45.1, railway="station"), node(4, "London Paddington", lat=45.1005,
+                                                                    railway="station", wikidata="Q2")]
+    wd = {"Q1": wd_entry(stmt("P1373", 20000, "2023-01-01")), "Q2": wd_entry(stmt("P1373", 90000, "2023-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd)
+    assert sorted(p["name"] for p in doc["pois"]) == ["London Paddington", "大久保", "新大久保"]
+
+
 def test_network_index_counts_sites_of_items_far_apart():
     docs = [{"pois": [{"type": "university", "wikidata": "Q1", "lat": 19.4, "lon": -99.1},
                       {"type": "university", "wikidata": "Q1", "lat": 19.41, "lon": -99.1},      # same site (1.1 km)
