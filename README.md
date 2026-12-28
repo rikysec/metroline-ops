@@ -393,7 +393,9 @@ deploy-dati.sh --comando '{"id": "poi-rescore", "nonce": "2026-12-28a", "cmd": [
 
 The report (per city: count and visitors before and after, the biggest changes, dropped and added POIs, flags,
 overrides matching nothing) is `report.txt` / `report.json` in the run's folder under `~/mtld/state/poi_rescore/`.
-Restore: copy the backup folder's files back into the served folder.
+Undo: `["python3", "fleet/poi_rescore.py", "--served", "--restore", "~/mtld/state/poi_rescore/<stamp>/backup"]` puts the
+files back and gives their catalogue entries a new stamp (so the apps download them again and the next fleet run
+adopts them; copying the files back by hand would leave the rescored copy in every client's cache).
 
 Fair-use note: the OSM wiki asks heavy or commercial users to self-host Overpass. The fleet stays well inside the
 "does not disturb" envelope; if the daily volume ever has to grow, the plan is a self-hosted Overpass with regional

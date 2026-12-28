@@ -28,6 +28,9 @@ Works only on the files, or the directory, named on the command line. Per POI, f
     averaged across distant sites by rules 1) dropped. Positions inside that reach stay as served.
 Then tier, count, visitors and the stamp of poi_cities.json.
 
+Undo:   python3 fleet/poi_rescore.py --served --restore ~/mtld/state/poi_rescore/<stamp>/backup
+        (the files back, each catalogue entry with a new stamp so the apps download them again).
+
 Safety: --dry-run changes nothing served: it writes the report and fills the Wikidata row cache (so the real run
 asks Wikidata nothing again). Every file rewritten is first copied to <work>/backup/, then replaced
 atomically (same folder, os.replace); a file is rewritten only when its content changes, and files already at rules
@@ -266,6 +269,40 @@ def rescore_doc(doc, entry, rows, overrides, network, city_bboxes, today=None):
     return new, report
 
 
+def restore(backup_dir, data_dir, cat_path, work, dry_run=False):
+    """Undo a run: every poi_<id>.json.gz of backup_dir goes back into data_dir (the current file is backed up in turn),
+    and its catalogue entry gets the restored count and visitors with a NEW stamp, so the apps download it again and
+    the next fleet run adopts it (an old stamp would leave the rescored copy in every client's cache)."""
+    names = sorted(n for n in os.listdir(backup_dir) if re.match(r"^poi_.+\.json\.gz$", n))
+    docs = {}
+    for n in names:
+        try:
+            docs[n] = read_gz(os.path.join(backup_dir, n))
+        except (OSError, ValueError, EOFError) as ex:
+            sys.exit(f"backup file unreadable, nothing restored: {n} ({ex})")
+    print(f"{len(docs)} files to restore from {backup_dir}{' (dry run)' if dry_run else ''}")
+    if dry_run:
+        return 0
+    for n in names:
+        with open(os.path.join(backup_dir, n), "rb") as f:
+            write_atomic(os.path.join(data_dir, n), f.read(), os.path.join(work, "backup"))
+    if os.path.exists(cat_path):
+        with open(cat_path) as f:
+            catalogue = json.load(f)
+        stamp_iso = now_iso()
+        by_id = {(d.get("cityId") or n[4:-8]): d for n, d in docs.items()}
+        for e in catalogue.get("cities", []):
+            d = by_id.get(e.get("id")) if isinstance(e, dict) else None
+            if d is not None:
+                pois = [p for p in d.get("pois", []) if isinstance(p, dict)]
+                e.update(generated=stamp_iso, count=len(pois), visitorsPerDay=sum(p.get("visitorsPerDay", 0) for p in pois))
+        catalogue["updated"] = stamp_iso
+        data = (json.dumps(catalogue, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        write_atomic(cat_path, data, os.path.join(work, "backup"))
+    print(f"restored {len(docs)} files; what they replaced is in {os.path.join(work, 'backup')}")
+    return 0
+
+
 def _no_overpass(*a, **k):
     raise RuntimeError("poi_rescore never calls Overpass")
 
@@ -292,6 +329,8 @@ def main(argv=None):
     ap.add_argument("--budget-minutes", type=float, default=50, help="wall-clock budget (Wikidata stops before it)")
     ap.add_argument("--work", help="report and backups (default STATE/poi_rescore/<UTC stamp>)")
     ap.add_argument("--wd-cache", help="Wikidata row cache (default STATE/poi_work/poi_wd_rows.json.gz)")
+    ap.add_argument("--restore", metavar="BACKUP_DIR",
+                    help="put the city files of an earlier run's backup folder back into --dir, with a new stamp")
     a = ap.parse_args(argv)
     paths = mtl_paths.resolve()
     if a.served:
@@ -300,8 +339,13 @@ def main(argv=None):
         ap.error("name the served folder (--served or --dir) or the files to rescore")
     B.overpass = _no_overpass           # never: the rescore works on what is served and on Wikidata only
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    work = a.work or os.path.join(paths["state"], "poi_rescore", stamp + ("-dry" if a.dry_run else ""))
+    work = a.work or os.path.join(paths["state"], "poi_rescore", stamp + ("-dry" if a.dry_run else "")
+                                  + ("-restore" if a.restore else ""))
     os.makedirs(work, exist_ok=True)
+    if a.restore:
+        if not a.dir:
+            ap.error("--restore needs the served folder (--served or --dir)")
+        return restore(a.restore, a.dir, a.catalogue or os.path.join(a.dir, "poi_cities.json"), work, a.dry_run)
     B.DEADLINE = time.time() + a.budget_minutes * 60
 
     files = [os.path.abspath(f) for f in a.files] if a.files else sorted(glob.glob(os.path.join(a.dir, "poi_*.json.gz")))

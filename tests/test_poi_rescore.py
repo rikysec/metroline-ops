@@ -264,6 +264,20 @@ def test_only_the_named_files_and_never_overpass(served, monkeypatch):
         R.main(["--dry-run"])
 
 
+def test_restore_puts_the_files_back_with_a_new_stamp(served):
+    original = (served / "demand" / "poi_beta.json.gz").read_bytes()
+    assert run(served) == 0
+    rescored = json.loads((served / "demand" / "poi_cities.json").read_text())
+    stamp = {e["id"]: e["generated"] for e in rescored["cities"]}["beta"]
+    assert run(served, "--restore", str(served / "work" / "backup"), "--work", str(served / "undo")) == 0
+    assert (served / "demand" / "poi_beta.json.gz").read_bytes() == original
+    cat = {e["id"]: e for e in json.loads((served / "demand" / "poi_cities.json").read_text())["cities"]}
+    assert cat["beta"]["generated"] >= stamp and cat["beta"]["count"] == len(BETA_POIS)
+    assert cat["beta"]["visitorsPerDay"] == sum(p["visitorsPerDay"] for p in BETA_POIS)
+    assert cat["gamma"]["generated"] == "2026-10-05T10:45:11Z"
+    assert read_gz(served / "undo" / "backup" / "poi_beta.json.gz")["rules"] == 2          # the undo can be undone
+
+
 def test_source_strings_give_the_size_back():
     g = R.facts_from_source({"source": "capacity", "visitorsPerDay": 21000})
     assert round(g["capacity"]) == 70000
