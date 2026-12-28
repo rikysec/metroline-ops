@@ -423,6 +423,9 @@ def public_doc(tick, heartbeat, jobs_state, poi_summary, grid_summary, health, l
     for key, s in (("grid_fleet", grid_summary), ("poi_fleet", poi_summary), ("heritage_fleet", heritage_summary)):
         if isinstance(s, dict) and isinstance(s.get("baked"), int) and isinstance(s.get("total"), int):
             cities[key] = {"baked": s["baked"], "total": s["total"]}
+            if key == "poi_fleet" and _count(s.get("outdated_query")):
+                # the baked POI cities still on an older Overpass query: the catch-up, watched from outside
+                cities[key]["outdated_query"] = s["outdated_query"]
     fleet = layer_summary.get("fleet") if isinstance(layer_summary, dict) else None
     counts = fleet.get("counts") if isinstance(fleet, dict) else None
     if isinstance(counts, dict) and _count(fleet.get("total")) and \

@@ -41,7 +41,7 @@ until they are deleted from the repository; do not use them.
 | `app_config.json`, `fleet/publish_app_config.py` | release, job `app_config` | the file the apps read at launch (minimum build, emergency switches) and the job that publishes it (below) |
 | `fleet/mtl_paths.py` | imported by everything | the one place where paths are decided (environment variables below) |
 | `fleet/*.py` | jobs | the bakes (POI, GHSL grids and terrain, pinned terrain) and the layer sources (fetch and clip only) |
-| `~/mtld/state/` | private | job state, logs, Overpass cache (14 days), GHSL tile cache (≤ 3 GB), `worldbank.json`, `private_status.json`, command inbox, `layer_src/` (clipped open data, below) |
+| `~/mtld/state/` | private | job state, logs, Overpass cache (kept 200 days), GHSL tile cache (≤ 3 GB), `worldbank.json`, `private_status.json`, command inbox, `layer_src/` (clipped open data, below) |
 | `~/mtld/data/demand/` | served | the files, plus `_ops/status.json` |
 
 Paths come from `fleet/mtl_paths.py`: `METROLINE_HOME` (default `~/mtld`), `METROLINE_OPS_REPO` (default: this
@@ -61,7 +61,7 @@ Caddy, the tunnel or launchd, or reads a secret.
 | `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`, 200 as JSON with `nosniff` and its own `public, max-age=300, stale-if-error=86400` on `app_config.json`; file counts |
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
 | `heritage_fleet` | 1 day | no | `--budget-minutes 20 --max-cities 12 --max-queries 20 --refresh-days 180`: the heritage layer of the 1000 cities for the Pro cost engine (below): the shipped seed published without network when a file is missing, then a slow Wikidata refresh (≤ 20 SPARQL requests a run) |
-| `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use; the cities whose file comes from an older Overpass query (`poi_bake.QUERY_VERSION`) are rebaked first, biggest first, within the same cap and so at the same rate (the 1000 cities to query 2: about 15 days at 70 a day), and that rule ends by itself ([below](#the-overpass-query-version)) |
+| `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use; the cities whose file comes from an older Overpass query (`poi_bake.QUERY_VERSION`) are rebaked first, biggest first, within the same cap and so at the same rate (the 1000 cities to query 2: at least 15 days, at 70 a day when every run reaches its 35th city); a city whose bake fails 3 times in a row waits for its refresh clock instead, and the rule ends by itself ([below](#the-overpass-query-version)) |
 | `grid_fleet` | 3 h (weekly once the initial bake is done) | yes | `--budget-minutes 45 --max-cities 60`; after a guard stop it may retry after 60 minutes |
 | `layer_sources` | 3 h | yes | `--fleet --budget-minutes 45 --budget-mb 2000 --net-cap-24h-mb 8000 --max-download-mb 1200 --max-active 12 --kept-cap-mb 8000`: open data for the next layers, fetched and clipped for the 8 launch cities, then the validation cities, then the top-1000 by rank, as far as the kept-cap and the disk admit (below); after a guard stop it may retry after 60 minutes |
 
@@ -98,7 +98,8 @@ tiles: up to ≈ 1.7 GB): at the start of a tick with less than 38 GB free the a
 * **Public**, `https://data.metroline.app/demand/_ops/status.json` (served with `no-store`): `schema`, `tick`,
   `heartbeat` (refreshed every 5 minutes even during a long job: older than 30 minutes means the server or the
   agent is down), `cities` (baked/total per fleet, served file counts, and for the layer sources
-  `{"covered", "pending", "deferred", "total"}`), `jobs` (the last run of each job: `ok`, `ko`, or `paused` when
+  `{"covered", "pending", "deferred", "total"}`; for the POI fleet also `outdated_query`, the baked cities still on an
+  older Overpass query, [below](#the-overpass-query-version)), `jobs` (the last run of each job: `ok`, `ko`, or `paused` when
   the guard's sentinel stopped it, which is by design and ends at the job's next run), `jobs_since` (only for the
   jobs that are not `ok`: the time of the run that put them in that state) and `app_config` (`schema`, `updated`,
   `sha12`, the first 12 hex digits of the SHA-256 of the app config file being served, and `since`, when those
@@ -404,15 +405,23 @@ older: every file baked before the record existed, and every adopted one.
 * **Never raised without Overpass**: `--rescore` (it keeps the lower of the record and its cached answer's version,
   and a city without a record stays without), the adoption of newer served stamps written by `fleet/poi_rescore.py`,
   `--adopt-only` and `--catalogue-only` leave the record as it was.
+* **A city that keeps failing**: an outdated city whose bake failed 3 times in a row (`CATCHUP_MAX_FAILS`; the
+  state's `fails`, counting a remark twice, a busy Overpass, an error or an empty bake, not a Wikidata failure, which
+  leaves an answer of the current query in the cache, nor a rescore) leaves the catch-up and waits for its refresh
+  clock as before, still with the current query; it still counts as outdated. Without it, a city whose current query
+  always fails would take a place before the refresh in every run, and a busy one would stop every run. A good bake
+  clears the count.
 * **Ends by itself**: once every city has an answer of the current query, the queue is exactly the one of before
   (never-baked by rank, then stale by clock). A later `QUERY_VERSION` starts the same catch-up again with no other
   change.
 * **The catch-up to query 2**: every file served when the record was added had been baked with query 1, and no
-  state entry has a record, so all 1000 cities are behind: about 15 days at 70 cities a day, longer when a 50-minute
-  run ends before its 35th city. Each rebake also restarts its city's 90-day clock, so the next refresh comes back as
+  state entry has a record, so all 1000 cities are behind: at least 15 days (70 cities a day when every run reaches
+  its 35th city; with the 60 s between cities, the slot waits and the 12-minute reserve, 20 to 30 a run, so 17 to 25
+  days, is likelier). Each rebake also restarts its city's 90-day clock, so the next refresh comes back as
   a wave of the same length.
-  `outdated_query` (with `query_version`) in `poi_fleet_summary.json`, in the private status
-  (`deploy-dati.sh --controllo`), counts the baked cities still behind, and `last_note` says it while it is above 0.
+  `outdated_query` (with `query_version`) in `poi_fleet_summary.json` and in the public status
+  (`cities.poi_fleet.outdated_query`) counts the baked cities still behind, `outdated_query_waiting` (summary only)
+  those of them back on the refresh clock after 3 failed bakes, and `last_note` says both while they are above 0.
 
 **Rebuilding without Overpass.** `fleet/poi_fleet.py --rescore` rebakes every city that has a cached Overpass answer
 (or the `--only` ids) with the current rules: no Overpass, Wikidata only for missing items, no cache deleted, no
@@ -673,7 +682,7 @@ guard.
   `poi_cities.json`, else the file's own date, else its modification time, never "today"): the 90-day refresh keeps
   its schedule and the adoption asks Overpass nothing. An adopted POI file records no Overpass query version, so the
   fleet rebakes the adopted cities once with the current query, by rank, within its usual `--max-cities` cap (the
-  same Overpass rate as the refresh: about 15 days for 1000 cities; [the query version](#the-overpass-query-version)).
+  same Overpass rate as the refresh: at least 15 days for 1000 cities; [the query version](#the-overpass-query-version)).
   Files that do not check out are not adopted and get baked again.
 * **Bake version.** A city baked here with an older `BAKE_VERSION` is due again, as before. An adopted city keeps the
   version its files carry (none so far: `LEGACY_BAKE_VERSION`, 1) and is re-baked for an older version only with
@@ -697,7 +706,7 @@ before 7 December 2026: `deploy-dati.sh --caddyfile` installs the current one).
 `python3 -m pytest tests` (pytest, standard library otherwise): the guard (parsers of the macOS tools, gate, pageout
 rate on both sides of the threshold, night window, pageout history, sentinel), the agent on a throw-away copy
 (public/private split, `DEPLOYED`, heavy jobs stopped by the sentinel and shown as `paused`, since when a job is
-not ok, command inbox, the app config entry of the public status, a copy with an invalid `app_config.json` or a
+not ok, command inbox, the app config entry and the POI catch-up count of the public status, a copy with an invalid `app_config.json` or a
 minimum build above the released one refused by `--controllo`), the shipped `jobs.json`, the paths of every script
 and the pinned lock; a seeded folder (adoption, bake-version rule, catalogue guard, POI stamps) and `health.py`
 against both Caddyfiles, a host without the app config file and one that serves it with the one-day header.
@@ -728,7 +737,8 @@ Wikidata replaced by fakes, a real SPARQL answer as a fixture): number parsing, 
 ceilings, closures, station parts, airports, universities, merging, overrides, malls, names, a remark or a partial
 Wikidata answer keeping the city due, the caches and `--rescore`, the Overpass query version (the three queue groups,
 a failure within its group, the catch-up's end, the record after a live and a cached answer, an older cached answer
-asked again, never raised by a rescore, an adoption or a catalogue rewrite, the summary count), and the served-file
+asked again, never raised by a rescore, an adoption or a catalogue rewrite, the summary count, a city out of the
+catch-up after 3 failed bakes in a row and back after a good one), and the served-file
 rescore (dry run, backups, idempotence, missing items, only the named files).
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests

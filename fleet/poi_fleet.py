@@ -19,13 +19,16 @@ older query than poi_bake.QUERY_VERSION (the state's "query"; none recorded = ol
 bake is older than --refresh-days (oldest first). The middle group is a catch-up within the same --max-cities cap
 (the Overpass rate does not change) and ends by itself: once every city has an answer of the current query the order
 is the one of the first and last groups only. Only a bake from an answer of the current query records it; a rescore
-or an adoption never raises it, and a cached answer of an older query is never reused instead of asking Overpass.
+or an adoption never raises it, and a cached answer of an older query is never reused instead of asking Overpass. An
+outdated city whose bake failed CATCHUP_MAX_FAILS times in a row (the state's "fails", reset by a bake that succeeds)
+leaves the middle group and waits for its refresh clock as before (it still counts as outdated), so a city whose
+current query always fails cannot head every run, or stop every run, forever.
 After each city the file is moved atomically into the served folder and poi_cities.json is regenerated, so the app
 sees every city as soon as it is done. A busy Overpass (429/503/504/timeouts on every attempt) or a refused Wikidata
 User-Agent ends the run early: the next run tries again. The run never schedules work past its deadline (the bake
 reads `poi_bake.DEADLINE`), so the agent's timeout never kills it mid-city. An Overpass 'remark' (a partial answer)
-twice for one city skips that city only. A city that failed in the last day goes after the others. Standard library
-only.
+twice for one city skips that city only. A city that failed in the last day goes after the others of its group.
+Standard library only.
 
 Caches (STATE/poi_work): the raw Overpass answer of every city (poi_<id>.osm.json.gz, kept OSM_KEEP_DAYS = 200 days,
 longer than the refresh, reused by a bake for OSM_REUSE_DAYS = 14 when it comes from the current query) and the
@@ -66,6 +69,7 @@ WD_CACHE = "poi_wd_rows.json.gz"
 SLEEP_BETWEEN_CITIES_S = 60  # Overpass dispatcher penalty is capped at 60 s: a fixed floor between queries keeps the slot clean
 CITY_RESERVE_S = 12 * 60     # a city is not started with less than this left: one worst-case Overpass round
 ASK_OVERPASS = float("-inf")  # an osm_max_age_days no cached answer meets: poi_bake.bake asks Overpass
+CATCHUP_MAX_FAILS = 3        # an outdated city whose bake failed this many times in a row leaves the catch-up (in_catch_up)
 
 
 def now_iso():
@@ -113,11 +117,26 @@ def query_outdated(st):
     return isinstance(q, bool) or not isinstance(q, int) or q < poi_bake.QUERY_VERSION
 
 
-def outdated_query_count(cities, state):
+def failures_in_a_row(st):
+    """The state's "fails": the bakes of the city that failed in a row since its last good one (0 when absent)."""
+    f = st.get("fails")
+    return f if isinstance(f, int) and not isinstance(f, bool) and f > 0 else 0
+
+
+def in_catch_up(st):
+    """An outdated city keeps its catch-up place (before the stale ones) until its bake has failed CATCHUP_MAX_FAILS
+    times in a row: then it waits for its refresh clock as before the query version was recorded (each attempt still
+    asks the current query). Without this, a city whose current query always fails (a remark twice, or a busy
+    Overpass every time) would take a place before the refresh in every run, or stop every run, for good."""
+    return query_outdated(st) and failures_in_a_row(st) < CATCHUP_MAX_FAILS
+
+
+def outdated_query_count(cities, state, waiting=False):
     """Baked cities of the list whose file comes from an older query (the catch-up still to do; never-baked cities
-    are total - baked)."""
+    are total - baked); waiting=True: only those that left the catch-up after CATCHUP_MAX_FAILS failed bakes."""
     cs = state.get("cities", {})
-    return sum(1 for c in cities if cs.get(c["id"], {}).get("generated") and query_outdated(cs[c["id"]]))
+    return sum(1 for c in cities if cs.get(c["id"], {}).get("generated") and query_outdated(cs[c["id"]])
+               and (not waiting or not in_catch_up(cs[c["id"]])))
 
 
 def osm_reuse(cached, rescore, forced):
@@ -204,6 +223,7 @@ def write_summary(state, cities, note):
         "oldest_bake": oldest, "last_run": state.get("last_run"), "last_note": note,
         "last_cities": state.get("last_cities", []), "recent_failures": dict(list(failed.items())[-10:]),
         "query_version": poi_bake.QUERY_VERSION, "outdated_query": outdated_query_count(cities, state),
+        "outdated_query_waiting": outdated_query_count(cities, state, waiting=True),
     }
     write_json_atomic(SUMMARY_FILE, summary)
     return summary
@@ -299,9 +319,10 @@ def adopt_served_files(cities, state):
 
 def build_queue(cities, state, only, refresh_days, max_cities):
     """--only = exactly those ids (unknown ids are an error); else never-baked by rank, then the baked cities whose
-    answer came from an older Overpass query (query_outdated) by rank, then the other stale ones (oldest first). The
+    answer came from an older Overpass query (in_catch_up) by rank, then the other stale ones (oldest first). The
     groups are disjoint (a city appears once) and the middle one empties itself: with every city on the current query
-    the queue is never-baked + stale, as before the query version was recorded."""
+    the queue is never-baked + stale, as before the query version was recorded. An outdated city out of the catch-up
+    (CATCHUP_MAX_FAILS failed bakes in a row) is in the stale group when its clock says so."""
     if only:
         want = [x.strip() for x in only.split(",") if x.strip()]
         known = {c["id"]: c for c in cities}
@@ -321,12 +342,12 @@ def build_queue(cities, state, only, refresh_days, max_cities):
         return (failed_today(c), c.get("rank", 10**6))
     never = sorted((c for c in cities if not cs.get(c["id"], {}).get("generated")), key=by_rank)
     baked = [c for c in cities if cs.get(c["id"], {}).get("generated")]
-    outdated = sorted((c for c in baked if query_outdated(cs[c["id"]])), key=by_rank)
+    outdated = sorted((c for c in baked if in_catch_up(cs[c["id"]])), key=by_rank)
 
     def clock(c):     # the date of the Overpass answer, else the bake stamp
         st = cs.get(c["id"], {})
         return st.get("osmAt") or st["generated"]
-    stale = sorted((c for c in baked if not query_outdated(cs[c["id"]]) and days_since(clock(c)) >= refresh_days),
+    stale = sorted((c for c in baked if not in_catch_up(cs[c["id"]]) and days_since(clock(c)) >= refresh_days),
                    key=lambda c: (failed_today(c), clock(c)))
     return (never + outdated + stale)[:max_cities]
 
@@ -409,6 +430,12 @@ def main():
             refused = str(e)
             return None
 
+    def failed(st):
+        # a failed bake of a run that may ask Overpass, counted in a row (in_catch_up); a rescore asks nothing, and a
+        # Wikidata failure leaves an answer of the current query in the cache (the next run reuses it, no new query)
+        if not a.rescore:
+            st["fails"] = failures_in_a_row(st) + 1
+
     state["last_run"] = now_iso()
     touched_network = False
     reserve = 3 * 60 if a.rescore else CITY_RESERVE_S
@@ -440,12 +467,14 @@ def main():
             continue
         except poi_bake.OverpassBusy as e:
             st["error"] = str(e)[:300]
+            failed(st)
             note = f"overpass busy at {c['id']} — stopping this run"
             print("  " + note, flush=True)
             break
         except poi_bake.OverpassIncomplete as e:
             # a partial answer (remark) twice for this city: nothing published, the city stays due, the run goes on
             st["error"] = str(e)[:300]
+            failed(st)
             print(f"  {st['error']} — skipped, the city stays due", flush=True)
             continue
         except poi_bake.WikidataRefused as e:
@@ -462,10 +491,12 @@ def main():
             break
         except Exception as e:  # noqa: BLE001
             st["error"] = f"{type(e).__name__}: {e}"[:300]
+            failed(st)
             print(f"  ERROR {st['error']}", flush=True)
             continue
         if not r:
             st["error"] = "bake produced nothing"
+            failed(st)
             continue
         src = os.path.join(WORK, f"poi_{c['id']}.json.gz")
         dst = os.path.join(DATA, f"poi_{c['id']}.json.gz")
@@ -483,6 +514,8 @@ def main():
         flags += len(r.get("flags") or [])
         st.pop("error", None)
         st.pop("adopted", None)
+        if not a.rescore:
+            st.pop("fails", None)     # a good bake of the current query: the catch-up rule starts again from 0
         done.append(c["id"])
         state["last_cities"] = done[-20:]
         write_json_atomic(STATE_FILE, state)
@@ -496,6 +529,9 @@ def main():
     behind = outdated_query_count(cities, state)
     if behind:
         note += f"; {behind} cities still on an Overpass query older than v{poi_bake.QUERY_VERSION}"
+        waiting = outdated_query_count(cities, state, waiting=True)
+        if waiting:
+            note += f" ({waiting} after {CATCHUP_MAX_FAILS} failed bakes in a row, back on the refresh clock)"
     if unmatched:
         note += "; overrides matching nothing: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in unmatched.items())
         print("  overrides matching nothing: " + json.dumps(unmatched, ensure_ascii=False), flush=True)

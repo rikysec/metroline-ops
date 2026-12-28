@@ -151,6 +151,7 @@ def test_a_partial_answer_publishes_nothing_and_the_city_stays_due(host, monkeyp
     # a remark skips the city, not the run: beta and gamma are baked with one request each
     assert len(asked) == 4 and "error" not in st["beta"] and st["beta"]["generated"] > old
     assert st["gamma"]["count"] == 2
+    assert st["alpha"]["fails"] == 1 and "fails" not in st["beta"]                # a failed bake, counted in a row
 
     # Wikidata incomplete: the Overpass answer is cached, nothing is published, the city stays due
     write_gz(host.work / "poi_alpha.osm.json.gz",
@@ -162,6 +163,7 @@ def test_a_partial_answer_publishes_nothing_and_the_city_stays_due(host, monkeyp
     assert "wikidata" in st["alpha"]["error"].lower() and st["alpha"]["generated"] == old[:10] + "T00:00:00Z"
     assert (host.data / "poi_alpha.json.gz").read_bytes() == before
     assert (host.work / "poi_alpha.osm.json.gz").exists()                          # reused by the next run
+    assert st["alpha"]["fails"] == 1      # a Wikidata failure is not counted: the answer is cached, no new query
 
 
 def test_a_busy_overpass_stops_the_run_after_one_city(host, monkeypatch):
@@ -333,6 +335,8 @@ def test_the_catch_up_ends_by_itself(host, monkeypatch):
                 st["osmAt"] = _ago(now, rng.randint(0, 200))
             if rng.random() < 0.2:
                 st.update(error="x", last_attempt=_ago(now, rng.choice((0.2, 3))))
+            if rng.random() < 0.3:
+                st["fails"] = rng.randint(1, 6)                                # no effect once on the current query
             state["cities"][c["id"]] = st
         for cap in (35, 500):
             want = [c["id"] for c in _queue_before_the_query_version(cities, state, 90, cap)]
@@ -455,3 +459,93 @@ def test_the_recorded_query_rule(host, monkeypatch):
     assert F.recorded_query(1, 2, True) == 1 and F.recorded_query(2, 1, True) == 1 and F.recorded_query(2, 2, True) == 2
     assert F.query_outdated({}) and F.query_outdated({"query": 1}) and F.query_outdated({"query": True})
     assert not F.query_outdated({"query": F.poi_bake.QUERY_VERSION})
+
+
+def test_an_outdated_city_leaves_the_catch_up_after_three_failed_bakes(host, monkeypatch):
+    F = load_fleet(host, monkeypatch)
+    Q = F.poi_bake.QUERY_VERSION
+    assert F.CATCHUP_MAX_FAILS == 3
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cities = [_city(f"c{i}", i) for i in range(1, 7)]
+    state = {"cities": {
+        "c1": {"generated": _ago(now, 5), "fails": 3, "error": "partial", "last_attempt": _ago(now, 2)},   # out, fresh
+        "c2": {"generated": _ago(now, 5), "fails": 2},                                  # 2 in a row: still in
+        "c3": {"generated": _ago(now, 150), "osmAt": _ago(now, 150), "query": 1, "fails": 7},   # out, stale by clock
+        "c4": {"generated": _ago(now, 120), "osmAt": _ago(now, 120), "query": Q, "fails": 9},   # current: stale group
+        "c5": {"generated": _ago(now, 5), "fails": True},                               # malformed counts: 0
+        "c6": {"generated": _ago(now, 5), "fails": "3"},
+    }}
+    assert [c["id"] for c in F.build_queue(cities, state, None, 90, 35)] == ["c2", "c5", "c6", "c3", "c4"]
+    assert F.outdated_query_count(cities, state) == 5 and F.outdated_query_count(cities, state, waiting=True) == 2
+    assert not F.in_catch_up(state["cities"]["c4"]) and F.failures_in_a_row({"fails": -1}) == 0
+    assert [c["id"] for c in F.build_queue(cities, state, "c1", 90, 35)] == ["c1"]          # --only unchanged
+
+
+def test_a_city_whose_current_query_keeps_failing_waits_for_its_clock(host, monkeypatch):
+    """A remark twice, then a busy Overpass, then a remark: three failed bakes in a row, and the city no longer
+    heads every run before the refresh; a good bake later records the query and clears the count."""
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    recent = _ago(now, 10)                                           # not stale: only the query makes them due
+    for cid in ("alpha", "beta", "gamma"):
+        seed(host, cid, recent)
+    assert host("--adopt-only").returncode == 0
+    F = load_fleet(host, monkeypatch)
+    B = F.poi_bake
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    monkeypatch.setattr(F.time, "sleep", lambda s: None)
+    monkeypatch.setattr(B, "overpass_wait_for_slot", lambda *a, **k: 0.0)
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    mode, asked = {"v": "ok"}, []
+
+    def answer(url, data=None, timeout=0, headers=None):
+        asked.append(url)
+        if mode["v"] == "busy":
+            raise B.urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        if mode["v"] == "remark" or (mode["v"] == "remark-first" and len(asked) <= 2):
+            return {"elements": ELEMENTS[:1], "remark": "runtime error: Query timed out"}
+        return {"elements": ELEMENTS}
+    monkeypatch.setattr(B, "http_json", answer)
+    argv = ["poi_fleet.py", "--cities", str(host.tmp / "cities.json"), "--overrides", str(host.tmp / "overrides.json"),
+            "--budget-minutes", "30"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def run(m):
+        mode["v"] = m
+        del asked[:]
+        assert F.main() == 0
+        return state_of(host), json.loads((host.state / "poi_fleet_summary.json").read_text())
+    st, _ = run("remark-first")                                      # alpha: a remark twice; beta, gamma baked
+    assert st["alpha"]["fails"] == 1 and st["beta"]["query"] == st["gamma"]["query"] == 2
+    st, _ = run("busy")                                              # alpha alone in the catch-up: busy, run stopped
+    assert st["alpha"]["fails"] == 2 and len(asked) == 3 * len(B.OVERPASS)
+    st, summary = run("remark")
+    assert st["alpha"]["fails"] == 3 and "query" not in st["alpha"]
+    assert summary["outdated_query"] == 1 and summary["outdated_query_waiting"] == 1
+    assert "1 cities still on an Overpass query older than v2 (1 after 3 failed bakes in a row, back on the refresh " \
+           "clock)" in summary["last_note"]
+    # out of the catch-up: its clock is 10 days old, so nothing is due and the next run asks Overpass nothing
+    st, summary = run("ok")
+    assert asked == [] and "nothing due" in summary["last_note"] and st["alpha"]["fails"] == 3
+    # a rescore asks nothing: its failures are not counted
+    monkeypatch.setattr(B, "bake", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(sys, "argv", argv + ["--rescore"])
+    assert F.main() == 0
+    st = state_of(host)
+    assert "boom" in st["beta"]["error"] and "fails" not in st["beta"] and st["alpha"]["fails"] == 3
+    monkeypatch.undo()
+    # once its clock says it is due, it is rebaked in the stale group with the current query, and the count goes
+    F = load_fleet(host, monkeypatch)
+    asked = _fake_overpass(F, monkeypatch)
+    state = json.loads((host.state / "poi_fleet.json").read_text())
+    old = _ago(now, 100)
+    state["cities"]["alpha"].update(generated=old, osmAt=old)
+    for cid in ("beta", "gamma"):
+        state["cities"][cid].pop("error", None)
+    (host.state / "poi_fleet.json").write_text(json.dumps(state))
+    assert [c["id"] for c in F.build_queue(host.cities, state, None, 90, 35)] == ["alpha"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert F.main() == 0
+    st = state_of(host)
+    assert len(asked) == 1 and st["alpha"]["query"] == 2 and "fails" not in st["alpha"] and "error" not in st["alpha"]
+    summary = json.loads((host.state / "poi_fleet_summary.json").read_text())
+    assert summary["outdated_query"] == 0 and summary["outdated_query_waiting"] == 0

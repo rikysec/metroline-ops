@@ -2,7 +2,8 @@
 """
 poi_rescore.py — applies the POI rules 2 (fleet/poi_bake.py) to SERVED poi_<city>.json.gz files, without Overpass:
 every rule that needs only the served POI (its type, name, position, Wikidata item and the figure its `source` names)
-and Wikidata. The next bake of each city (the 90-day refresh) brings what needs OSM again: relation airports, the
+and Wikidata. The next bake of each city with the current Overpass query (fleet/poi_fleet.py rebakes first the cities
+whose file comes from an older query, then the 90-day refresh) brings what needs OSM again: relation airports, the
 terminals, the radius box, OSM name:<lang> and lifecycle tags.
 
     python3 fleet/poi_rescore.py --served --dry-run          # the served folder (fleet/mtl_paths.py): report only

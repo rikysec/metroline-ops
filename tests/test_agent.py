@@ -380,6 +380,16 @@ def test_public_doc_is_a_whitelist():
     assert doc["jobs"] == {"a": "ok", "c": "ko", "d": "paused", "f": "ko", "g": "ko", "h": "ko"}
     assert doc["jobs_since"] == {"c": t, "d": t} and set(doc) == {"schema", "tick", "heartbeat", "cities", "jobs", "jobs_since"}
     assert "jobs_since" not in ops.public_doc("t", "h", {"a": {"last_rc": 0}}, None, None, None)
+    # the POI fleet's catch-up of the current Overpass query: its count only, and only a real count, only for poi_fleet
+    poi = {"baked": 1000, "total": 1000, "outdated_query": 965, "outdated_query_waiting": 2, "query_version": 2,
+           "last_note": "35 baked", "recent_failures": {"x": "secret"}}
+    doc = ops.public_doc("t", "h", {}, poi, dict(poi), None, None, dict(poi))
+    assert doc["cities"] == {"poi_fleet": {"baked": 1000, "total": 1000, "outdated_query": 965},
+                             "grid_fleet": {"baked": 1000, "total": 1000}, "heritage_fleet": {"baked": 1000, "total": 1000}}
+    assert ops.public_doc("t", "h", {}, dict(poi, outdated_query=0), None, None)["cities"]["poi_fleet"]["outdated_query"] == 0
+    for odd in ("965", True, -1, 9.5, None):
+        assert ops.public_doc("t", "h", {}, dict(poi, outdated_query=odd), None, None)["cities"]["poi_fleet"] == \
+            {"baked": 1000, "total": 1000}
     # the app config entry: schema, date and hash of a file that is in place, nothing else of the job's summary
     summary = {"checked": "2026-12-07T00:00:00Z", "action": "unchanged", "bytes": 594, "schema": 1, "updated": "2026-12-07",
                "sha12": "0123456789ab", "min_build": {"ios": 0}, "flags_off": ["store"], "message": ["en"]}
