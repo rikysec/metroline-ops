@@ -79,7 +79,8 @@ BETA_POIS = [
     poi("way/19", "hospital", "Bolnica (u izgradnji)", 44.77, 20.45, 6000, "area 50000 m2"),
     poi("node/20", "rail_station", "Novi Beograd", 44.812, 20.401, 100000, "P3872", "Q3"),
 ]
-GAMMA_POIS = [poi("way/1", "university", "Network University Gamma", 43.32, 21.9, 10500, "students 30000 / 2 sites", "Q6")]
+GAMMA_POIS = [poi("way/1", "university", "Network University Gamma", 43.32, 21.9, 4000,
+                  "students 30000 / 2 sites (network, capped 4000)", "Q6")]
 
 ROWS = {
     "Q801271": entry(stmt("P1373", 30000, "2019-01-01"), labels={"en": "Beograd Centar", "de": "Belgrad Zentrum"}),
@@ -180,8 +181,8 @@ def test_rules_2_applied_to_a_served_file(served):
     # universities: no enrolment for an open university, a network shares its students, a farm is no campus
     assert n["IGNOU Regional Centre"][0]["visitorsPerDay"] == 4000
     assert n["IGNOU Regional Centre"][0]["source"] == "default (open university)"
-    assert n["Network University"][0]["visitorsPerDay"] == 10500
-    assert n["Network University"][0]["source"] == "students 30000 / 2 sites"
+    assert n["Network University"][0]["visitorsPerDay"] == 4000             # 30 000 / 2 × 0.7, capped per site
+    assert n["Network University"][0]["source"] == "students 30000 / 2 sites (network, capped 4000)"
     assert "Agricultural Experimental Farm" not in n
     # malls: a terminal out, the same mall twice once; far, planned places out; beds read back from rules 1
     assert "Airport Terminal 2" not in n and "Usce" not in n and n["Usce Shopping Center"][0]["visitorsPerDay"] == 30000
