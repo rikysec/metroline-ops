@@ -379,7 +379,9 @@ next bake. It works only on the files or folder named, backs up every file it re
 (`~/mtld/state/poi_rescore/<stamp>/backup/`), writes atomically, skips files already at rules 2 (`--force` rescores
 them; same content, no write), leaves a city untouched when one of its items could not be fetched, and updates
 `count`, `visitorsPerDay` and `generated` in `poi_cities.json` (a new `generated` makes the app download the file
-again). The next fleet run adopts those stamps and keeps the refresh clock. Dry run first, then the real run:
+again). The next fleet run adopts those stamps and keeps the refresh clock. Dry run first (it changes nothing served;
+it fills the Wikidata row cache, about 18 000 items in 91 batches, so the real run asks nothing again), then the
+real run:
 
 ```
 deploy-dati.sh --comando '{"id": "poi-rescore-dry", "nonce": "2026-12-28a", "cmd": ["python3",

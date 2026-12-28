@@ -28,7 +28,8 @@ Works only on the files, or the directory, named on the command line. Per POI, f
     averaged across distant sites by rules 1) dropped. Positions inside that reach stay as served.
 Then tier, count, visitors and the stamp of poi_cities.json.
 
-Safety: --dry-run writes only the report. Every file rewritten is first copied to <work>/backup/, then replaced
+Safety: --dry-run changes nothing served: it writes the report and fills the Wikidata row cache (so the real run
+asks Wikidata nothing again). Every file rewritten is first copied to <work>/backup/, then replaced
 atomically (same folder, os.replace); a file is rewritten only when its content changes, and files already at rules
 2 are skipped (--force rescores them anyway): running it twice changes nothing. Wikidata is asked in batches of
 poi_bake.WIKIDATA_BATCH for the items missing from the row cache, within --budget-minutes; a city with an item that
@@ -286,7 +287,7 @@ def main(argv=None):
     ap.add_argument("--cities", default=os.path.join(HERE, "cities_top1000.json"), help="city list (bboxes)")
     ap.add_argument("--overrides", default=os.path.join(HERE, "poi_overrides.json"))
     ap.add_argument("--only", help="comma-separated city ids")
-    ap.add_argument("--dry-run", action="store_true", help="write the report only")
+    ap.add_argument("--dry-run", action="store_true", help="change nothing served: the report (and the row cache)")
     ap.add_argument("--force", action="store_true", help="rescore files already at the current rules too")
     ap.add_argument("--budget-minutes", type=float, default=50, help="wall-clock budget (Wikidata stops before it)")
     ap.add_argument("--work", help="report and backups (default STATE/poi_rescore/<UTC stamp>)")
