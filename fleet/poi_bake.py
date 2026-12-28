@@ -804,6 +804,56 @@ def airport_verdict(name, tags, f, today=None):
     return "keep", (8000.0 if intl else 2000.0)
 
 
+# ---------------------------------------------------------------------------------------------- universities (A4)
+STUDENT_VISITOR_CAP = 40_000     # visitors a day from students at one POI (≈ 57 000 students at 0.7)
+SMALL_CAMPUS_CAP = 4_000         # an open university's exam centre, an academy without a student count
+OPEN_UNIVERSITY_P31 = {"Q3351682", "Q6755402", "Q1273097"}       # open university, distance-education university
+OPEN_UNIVERSITY_QIDS = {"Q2028659", "Q3694529", "Q483758", "Q6974654", "Q7894421", "Q10296832", "Q421739", "Q3679860",
+                        "Q50379244"}   # IGNOU, AIOU, Anadolu, NOUN, Terbuka, Payame Noor, UNED, Arab Open University
+OPEN_UNIVERSITY_NAME = re.compile(
+    r"open university|national open|\bopen univ|distance (?:education|learning)|online university|virtual university"
+    r"|universitas terbuka|universidad (?:nacional )?abierta|a distancia|universidade aberta|fernuniversit"
+    r"|fernhochschule|teluq|teleuniversit|telematica|uninettuno|acikogretim|acik ogretim|acik ve uzaktan|uzaktan egitim"
+    r"|^uned\b|\bignou\b|\baiou\b|\bunad\b|المفتوحة|پیام نور|اوپن یونیورسٹی|मुक्त विश्वविद्यालय|开放大学|广播电视大学"
+    r"|放送大学|방송통신대|사이버대|открытый университет|дистанционн")
+FIELD_SITE_NAME = re.compile(   # farms, experimental stations, observatories: not campuses whatever their size
+    r"versuchs|\bfarm\b|\bferme\b|azienda agraria|fattoria|granja|农场|農場|试验站|实验站|试验基地|实验基地"
+    r"|experimental (?:station|farm|garden|field)|field station|observator|sternwarte|osservatorio|天文台|обсерватор"
+    r"|rasathane|arboretum|\bأرض\b")
+RESEARCH_NAME = re.compile(
+    r"research (?:centre|center|institute|station|park)|forschungs|institut de recherche|centre de recherche"
+    r"|centro de investigaci|centro di ricerca|研究所|研究院|研究中心|科学院|научно-исследовательск|\bнии\b|\bран\b")
+TEACHING_NAME = re.compile(
+    r"universit|universidad|universidade|universita|universite|university|大学|大學|college|колледж|университет"
+    r"|universitesi|docencia|school|escuela|ecole|scuola|faculty|facultad|facolta|faculte|(?<!科)学院|대학")
+ACADEMY_NAME = re.compile(
+    r"academy|akademie|academia|academie|accademia|академия|akademi|академія|أكاديمية|اکادمی|military|militar"
+    r"|военн|陆军|海军|空军|国防|防衛大学|사관학교|군사|حربية|عسكرية|سپاه")
+
+
+def university_kind(name, f, qid):
+    """'open' (open or distance university: its enrolment is national), 'field' (farm, observatory, experimental
+    station), 'research' (a research institute that does not teach), 'academy' (academy or military school without a
+    student count: capped low) or 'campus'."""
+    p31 = (f or {}).get("p31") or set()
+    if qid in OPEN_UNIVERSITY_QIDS or p31 & OPEN_UNIVERSITY_P31 or name_matches(OPEN_UNIVERSITY_NAME, name):
+        return "open"
+    if name_matches(FIELD_SITE_NAME, name):
+        return "field"
+    if name_matches(RESEARCH_NAME, name) and not name_matches(TEACHING_NAME, name):
+        return "research"
+    if name_matches(ACADEMY_NAME, name) and not name_matches(re.compile(r"universit|大学|大學|университет"), name):
+        return "academy"
+    return "campus"
+
+
+def site_count(ctx, ty, qid):
+    """How many POIs share this item's figure: its sites in this city, or across the fleet for a network."""
+    if not qid:
+        return 1
+    return max(1, ctx.get("sites", {}).get((ty, qid), 1), ctx.get("network_sites", {}).get(qid, 1))
+
+
 def score_place(ty, name, g, f, qid, ctx):
     """Visitors a day of one merged place: Wikidata figure, else a size rule, else a default. g = the OSM facts of the
     group (area, capacity, beds, iata, members), f = wd_facts of its item (or {}). Returns (visitors, source) or
@@ -840,11 +890,18 @@ def score_place(ty, name, g, f, qid, ctx):
             return cap * 0.3, f"capacity {cap:.0f}"
         return float(DEFAULT_VISITORS[ty]), "default"
     if ty == "university":
-        st = wd_size(f, "students", STUDENT_CEILING, name, qid, ctx, clamp=True)
+        kind = university_kind(name, f, qid)
+        st = None if kind == "open" else wd_size(f, "students", STUDENT_CEILING, name, qid, ctx, clamp=True)
         if st:
-            return st * STUDENT_FACTOR, f"students {st:.0f}"
+            n = site_count(ctx, ty, qid)
+            v = min(st / n * STUDENT_FACTOR, STUDENT_VISITOR_CAP)
+            return v, f"students {st:.0f}" + (f" / {n} sites" if n > 1 else "")
+        if kind in ("field", "research"):
+            return None, "not a teaching campus"
+        cap = SMALL_CAMPUS_CAP if kind in ("open", "academy") else AREA_CAP[ty]
         if g.get("area", 0) >= 5_000:
-            return g["area"] * 0.25, f"area {g['area']:.0f} m2"
+            v = g["area"] * 0.25
+            return min(v, cap), f"area {g['area']:.0f} m2" + (f" (capped {cap}, {kind})" if v > cap and cap < AREA_CAP[ty] else "")
         if g.get("members", 1) >= 3:
             return float(DEFAULT_VISITORS[ty]), "default (multi-site)"
         return None, "small campus"
@@ -853,7 +910,8 @@ def score_place(ty, name, g, f, qid, ctx):
         if not beds and g.get("beds") and g["beds"] <= BEDS_CEILING:
             beds = g["beds"]
         if beds:
-            return beds * BED_FACTOR, f"beds {beds:.0f}"
+            n = site_count(ctx, ty, qid) if beds is not g.get("beds") else 1
+            return beds / n * BED_FACTOR, f"beds {beds:.0f}" + (f" / {n} sites" if n > 1 else "")
         if g.get("area", 0) >= 5_000:
             return g["area"] * 0.12, f"area {g['area']:.0f} m2"
         return None, "small hospital"
@@ -908,7 +966,94 @@ def place_airports(raws, terminals, city):
     return out
 
 
-def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None):
+MERGE_NAME_M = 400              # the same place mapped twice: same name within 400 m
+MERGE_KEY_M = {"university": 1500, "hospital": 400}   # same institution name (faculties of one university)
+MERGE_QID_M = 3000              # same Wikidata item: one site within 3 km; farther apart they are separate sites
+
+
+def merge_places(raws):
+    """One group per place: elements of the same type sharing a Wikidata item within 3 km, the same institution
+    name nearby, the same name within 400 m, or (airports) the same IATA code. Members are taken largest first, so a
+    group sits at its largest member. A multi-site relation (university or hospital) only joins a group anchored
+    inside its own box and never anchors one. Returns (groups, dropped multi-site relations)."""
+    groups = []
+    dropped_multisite = 0
+    for r in sorted(raws, key=lambda r: (1 if r.get("multisite") else 0, -(r["area"] or 0), r["id"])):
+        key = institution_key(r["name"]) if r["type"] in ("university", "hospital") else None
+        nn = norm_name(r["name"])
+        placed = False
+        for g in groups:
+            if g["type"] != r["type"]:
+                continue
+            d = meters((r["lat"], r["lon"]), (g["lat"], g["lon"]))
+            if r.get("multisite"):
+                b = r.get("bounds") or {}
+                near = bool(b) and b["minlat"] <= g["lat"] <= b["maxlat"] and b["minlon"] <= g["lon"] <= b["maxlon"]
+                key_near = qid_near = near
+            else:
+                near = d < MERGE_NAME_M
+                key_near = d < MERGE_KEY_M.get(r["type"], MERGE_NAME_M)
+                qid_near = d < MERGE_QID_M
+            same_wd = bool(r["wd"]) and r["wd"] == g["wd"] and qid_near
+            same_key = bool(key) and g["key"] == key and key_near
+            # an airport's node, polygon and relation lie kilometres apart and share the IATA code or the name
+            same_name = bool(nn) and nn == norm_name(g["name"]) and (near or (r["type"] == "airport" and d < 5000))
+            same_iata = r["type"] == "airport" and bool(r["iata"]) and r["iata"] == g["iata"] and d < 8000
+            if same_wd or same_key or same_name or same_iata:
+                g["members"].append(r)
+                if not r.get("multisite"):
+                    g["area"] = max(g["area"], r["area"] or 0)
+                if not g["wd"] and r["wd"]: g["wd"] = r["wd"]
+                if not g["capacity"] and r["capacity"]: g["capacity"] = r["capacity"]
+                if not g["beds"] and r["beds"]: g["beds"] = r["beds"]
+                if not g["iata"] and r["iata"]: g["iata"] = r["iata"]
+                placed = True
+                break
+        if not placed:
+            if r.get("multisite"):
+                dropped_multisite += 1
+                continue
+            groups.append(dict(type=r["type"], key=key, wd=r["wd"], lat=r["lat"], lon=r["lon"], area=r["area"] or 0,
+                               name=r["name"], id=r["id"], iata=r["iata"], capacity=r["capacity"], beds=r["beds"],
+                               members=[r]))
+    return groups, dropped_multisite
+
+
+def absorb_faculties(pois):
+    """A university building scored by its footprint, within 3 km of a POI of the same institution scored by its
+    students, is part of that enrolment: it is not counted again (Sapienza, UNAM, Zagreb counted 1.5–2×)."""
+    counted = [p for p in pois if p["type"] == "university" and p["source"].startswith("students") and p.get("_key")]
+    out = []
+    for p in pois:
+        if p["type"] == "university" and p["source"].startswith("area") and p.get("_key") and any(
+                c["_key"] == p["_key"] and meters((c["lat"], c["lon"]), (p["lat"], p["lon"])) < MERGE_QID_M
+                for c in counted):
+            continue
+        out.append(p)
+    return out
+
+
+def network_index(docs, far_m=50_000, site_m=MERGE_QID_M):
+    """{qid: number of sites} for the university and hospital items that appear in places more than 50 km apart
+    across the served files (a university network or a national system: Tecmilenio, an open university, a hospital
+    chain). docs = iterable of served POI documents. Sites closer than 3 km are one site."""
+    pos = {}
+    for doc in docs:
+        for p in (doc or {}).get("pois", []):
+            if isinstance(p, dict) and p.get("wikidata") and p.get("type") in ("university", "hospital"):
+                pos.setdefault(p["wikidata"], []).append((p["lat"], p["lon"]))
+    out = {}
+    for q, pts in pos.items():
+        sites = []
+        for pt in pts:
+            if not any(meters(pt, s) < site_m for s in sites):
+                sites.append(pt)
+        if len(sites) > 1 and max(meters(a, b) for a in sites for b in sites) > far_m:
+            out[q] = len(sites)
+    return out
+
+
+def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None, network_sites=None):
     cid, bbox = city["id"], city["bbox"]
     cache = os.path.join(out_dir, f"poi_{cid}.osm.json")
     els = None
@@ -989,41 +1134,16 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
     print(f"  Wikidata: {sum(1 for e in rows.values() if e.get('st') or e.get('m'))} items with data")
     ctx = {"today": today, "flags": [], "station_qids": {r["wd"] for r in raws if r["type"] == "rail_station" and r["wd"]}}
 
-    # --- merge elements of the same institution (same wikidata id, or same key within 400 m) ---
-    groups = []
-    dropped_multisite = 0
-    for r in sorted(raws, key=lambda r: (1 if r.get("multisite") else 0, -(r["area"] or 0), r["id"])):
-        key = institution_key(r["name"]) if r["type"] in ("university", "hospital") else None
-        nn = norm_name(r["name"])
-        placed = False
-        for g in groups:
-            if g["type"] != r["type"]:
-                continue
-            same_wd = r["wd"] and g["wd"] and r["wd"] == g["wd"]
-            # a multi-site relation joins by identity (wikidata) or by name anywhere inside its own box
-            d = meters((r["lat"], r["lon"]), (g["lat"], g["lon"]))
-            close = r.get("multisite") or d < 400
-            same_key = bool(key) and g["key"] == key and close
-            # the same place mapped twice (node + area, or way + relation): same name within 400 m; an airport's
-            # node, polygon and relation lie kilometres apart and share the IATA code or the name
-            same_name = bool(nn) and nn == norm_name(g["name"]) and (close or (r["type"] == "airport" and d < 5000))
-            same_iata = r["type"] == "airport" and r["iata"] and r["iata"] == g["iata"] and d < 8000
-            if same_wd or same_key or same_name or same_iata:
-                g["members"].append(r)
-                if not r.get("multisite"):
-                    g["area"] = max(g["area"], r["area"] or 0)
-                if not g["wd"] and r["wd"]: g["wd"] = r["wd"]
-                if not g["capacity"] and r["capacity"]: g["capacity"] = r["capacity"]
-                if not g["beds"] and r["beds"]: g["beds"] = r["beds"]
-                placed = True; break
-        if not placed:
-            if r.get("multisite"):
-                dropped_multisite += 1
-                continue
-            groups.append(dict(type=r["type"], key=key, wd=r["wd"], lat=r["lat"], lon=r["lon"], area=r["area"] or 0,
-                               name=r["name"], id=r["id"], iata=r["iata"], capacity=r["capacity"], beds=r["beds"], members=[r]))
+    groups, dropped_multisite = merge_places(raws)
     if dropped_multisite:
         print(f"  multi-site relations without a building of their own: {dropped_multisite} dropped")
+    # same item, several sites of this city (a campus 3 km from another): the enrolment or the beds are shared
+    sites = {}
+    for g in groups:
+        if g["wd"] and g["type"] in ("university", "hospital"):
+            sites[(g["type"], g["wd"])] = sites.get((g["type"], g["wd"]), 0) + 1
+    ctx["sites"] = sites
+    ctx["network_sites"] = dict(network_sites or {})
 
     pois, dropped = [], {}
     ov_by_wd = {o["wikidata"]: o for o in overrides if o.get("wikidata")}
@@ -1035,10 +1155,10 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         ty = g["type"]; w = wd.get(g["wd"] or "", {})
         name = g["name"]
         # the group takes the name of its member with the shortest institution name (the institution itself)
+        # (its position stays the one of its largest member: the mean of the members put Peking University 11 km off
+        # and Mines Paris 168 km away)
         if ty in ("university", "hospital") and len(g["members"]) > 1:
             name = min((m["name"] for m in g["members"]), key=lambda n: (len(institution_key(n)), len(n)))
-            g["lat"] = sum(m["lat"] for m in g["members"]) / len(g["members"])
-            g["lon"] = sum(m["lon"] for m in g["members"]) / len(g["members"])
         ov = ov_by_wd.get(g["wd"]) or ov_by_name.get((cid, norm_name(name))) \
             or next((ov_by_name[(cid, norm_name(m["name"]))] for m in g["members"] if (cid, norm_name(m["name"])) in ov_by_name), None)
         if ov:
@@ -1060,7 +1180,7 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         tier = tier_of(visitors)
         pois.append(dict(id=g["id"], type=ty, name=(ov.get("name") if ov else None) or name, lat=round(g["lat"], 6), lon=round(g["lon"], 6),
                          visitorsPerDay=visitors, profile=PROFILE[ty], tier=tier, wikidata=g["wd"], source=src,
-                         merged=len(g["members"]), _ov=(id(ov) if ov else None)))
+                         merged=len(g["members"]), _ov=(id(ov) if ov else None), _key=g["key"]))
     # Two groups that resolved to the SAME override are the same place mapped twice (node + area far apart,
     # "Paddington" + "London Paddington"): keep the first, drop the rest.
     seen_ov, deduped = set(), []
@@ -1071,7 +1191,9 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
                 continue
             seen_ov.add(key)
         deduped.append(p)
-    pois = deduped
+    pois = absorb_faculties(deduped)
+    for p in pois:
+        p.pop("_key", None)
     pois.sort(key=lambda p: -p["visitorsPerDay"])
     out = dict(cityId=cid, generated=str(date.today()), schemaVersion=1,
                source="OpenStreetMap (Overpass) + Wikidata; curated by tools/ghsl-bake/poi_bake.py", pois=pois)

@@ -290,11 +290,10 @@ def test_a_measured_zero_drops_the_place_and_closed_items_lend_no_figure(tmp_pat
 
 
 def test_students_above_the_ceiling_are_clamped_and_flagged(tmp_path):
-    els = [node(1, "Indira Gandhi National Open University", amenity="university", wikidata="Q2028659"),
-           node(2, "x", lat=45.0005, amenity="university"), node(3, "y", lat=45.001, amenity="university")]
-    wd = {"Q2028659": wd_entry(stmt("P2196", 3000000, "2014-01-01"))}
+    els = [node(1, "Arizona State University", amenity="university", wikidata="Q670897")]
+    wd = {"Q670897": wd_entry(stmt("P2196", 95010, "2023-01-01"))}
     r, doc = bake_fixture(tmp_path, els, wd)
-    assert doc["pois"][0]["visitorsPerDay"] <= B.STUDENT_CEILING * B.STUDENT_FACTOR
+    assert doc["pois"][0]["visitorsPerDay"] == B.STUDENT_VISITOR_CAP          # 60 000 × 0.7 = 42 000 → the POI cap
     assert any("clamped" in f["action"] for f in r["flags"])
 
 
@@ -375,3 +374,91 @@ def test_an_airport_mapped_as_node_and_relation_is_one_poi(tmp_path):
     r, doc = bake_fixture(tmp_path, els, wd, city=CITY)
     [p] = doc["pois"]
     assert p["wikidata"] == "Q9694" and p["visitorsPerDay"] == round(66_800_000 / 365) and p["merged"] == 2
+
+
+# ------------------------------------------------------------------------------------------------ universities, merge (A4, A5)
+def test_an_open_university_gets_no_enrolment(tmp_path):
+    els = [way(1, "Indira Gandhi National Open University", 45.0, 7.0, 45.003, 7.004, amenity="university",
+               wikidata="Q2028659"),
+           way(2, "دانشگاه پیام نور", 45.05, 7.05, 45.053, 7.054, amenity="university"),
+           way(3, "National Open University of Nigeria", 45.1, 7.1, 45.1006, 7.1006, amenity="university",
+               wikidata="Q6974654")]
+    wd = {"Q2028659": wd_entry(stmt("P2196", 3000000, "2014-01-01")),
+          "Q6974654": wd_entry(stmt("P2196", 464000, "2020-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd, city={"id": "testcity", "bbox": [44.9, 6.9, 45.2, 7.2]})
+    by = {p["name"]: p for p in doc["pois"]}
+    assert by["Indira Gandhi National Open University"]["visitorsPerDay"] == B.SMALL_CAMPUS_CAP
+    assert by["دانشگاه پیام نور"]["visitorsPerDay"] == B.SMALL_CAMPUS_CAP
+    assert "National Open University of Nigeria" not in by                     # 2 900 m²: no campus to speak of
+    assert not any(p["source"].startswith("students") for p in doc["pois"])
+
+
+def test_a_network_shares_its_enrolment_across_its_sites(tmp_path):
+    els = [node(1, "Tecmilenio", amenity="university", wikidata="Q16644552")]
+    wd = {"Q16644552": wd_entry(stmt("P2196", 20000, "2022-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd, network_sites={"Q16644552": 4})
+    assert doc["pois"][0]["visitorsPerDay"] == 3500 and doc["pois"][0]["source"] == "students 20000 / 4 sites"
+
+
+def test_same_item_far_apart_is_two_sites_at_their_own_place(tmp_path):
+    # Peking University: main campus and a site 11 km away, one QID. Not averaged, not given the enrolment twice.
+    els = [way(1, "北京大学", 45.00, 7.00, 45.01, 7.01, amenity="university", wikidata="Q16952"),
+           way(2, "北京大学昌平校区", 45.10, 7.00, 45.102, 7.002, amenity="university", wikidata="Q16952"),
+           node(3, "北京大学 东门", lat=45.006, lon=7.006, amenity="university", wikidata="Q16952")]
+    wd = {"Q16952": wd_entry(stmt("P2196", 40000, "2025-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd)
+    by = {p["id"]: p for p in doc["pois"]}
+    assert set(by) == {"way/1", "way/2"}
+    assert by["way/1"]["merged"] == 2 and (by["way/1"]["lat"], by["way/1"]["lon"]) == (45.005, 7.005)
+    assert by["way/1"]["visitorsPerDay"] == by["way/2"]["visitorsPerDay"] == 14000      # 40 000 / 2 × 0.7
+    assert (by["way/2"]["lat"], by["way/2"]["lon"]) == (45.101, 7.001)
+
+
+def test_a_multisite_relation_joins_only_a_group_inside_its_box(tmp_path):
+    els = [rel(1, "Technische Universität München", 45.00, 7.00, 45.10, 7.10, amenity="university", wikidata="Q157808"),
+           way(2, "Technische Universität München - Stammgelände", 45.02, 7.02, 45.024, 7.025, amenity="university"),
+           way(3, "Technische Universität München", 45.50, 7.50, 45.503, 7.504, amenity="university")]
+    r, doc = bake_fixture(tmp_path, els, {"Q157808": wd_entry(stmt("P2196", 50000, "2024-01-01"))},
+                          city={"id": "testcity", "bbox": [44.9, 6.9, 45.6, 7.6]})
+    by = {p["id"]: p for p in doc["pois"]}
+    assert by["way/2"]["wikidata"] == "Q157808" and by["way/2"]["merged"] == 2      # enriched: inside the box
+    assert by["way/3"]["merged"] == 1 and by["way/3"]["wikidata"] is None           # same name, outside the box
+
+
+@pytest.mark.parametrize("name,kept", [
+    ("BOKU Wien, Versuchsgarten Groß-Enzersdorf", False), ("Ukulinga Research Farm", False),
+    ("Forschungsinstitut für Wildtierkunde und Ökologie", False), ("Kandilli Rasathanesi", False),
+    ("中国科学院水生生物研究所", False), ("中国科学技术大学苏州研究院", True), ("Universität Wien", True),
+    ("Centro de Investigación y Docencia Económicas", True), ("西安邮电大学长安校区", True), ("华北水利水电大学", True),
+])
+def test_field_sites_and_research_institutes_are_not_campuses(tmp_path, name, kept):
+    els = [way(1, name, 45.0, 7.0, 45.01, 7.01, amenity="university")]
+    r, doc = bake_fixture(tmp_path, els)
+    assert bool(doc["pois"]) == kept
+    if kept:
+        assert doc["pois"][0]["visitorsPerDay"] == B.AREA_CAP["university"]
+
+
+def test_an_academy_without_students_is_capped_low(tmp_path):
+    els = [way(1, "Военная академия РВСН", 45.0, 7.0, 45.01, 7.01, amenity="university")]
+    r, doc = bake_fixture(tmp_path, els)
+    assert doc["pois"][0]["visitorsPerDay"] == B.SMALL_CAMPUS_CAP and "academy" in doc["pois"][0]["source"]
+
+
+def test_network_index_counts_sites_of_items_far_apart():
+    docs = [{"pois": [{"type": "university", "wikidata": "Q1", "lat": 19.4, "lon": -99.1},
+                      {"type": "university", "wikidata": "Q1", "lat": 19.41, "lon": -99.1},      # same site (1.1 km)
+                      {"type": "university", "wikidata": "Q2", "lat": 19.4, "lon": -99.1},
+                      {"type": "university", "wikidata": "Q2", "lat": 19.5, "lon": -99.1}]},      # 11 km: not a network
+            {"pois": [{"type": "university", "wikidata": "Q1", "lat": 25.7, "lon": -100.3},
+                      {"type": "rail_station", "wikidata": "Q3", "lat": 0, "lon": 0}]}]
+    assert B.network_index(docs) == {"Q1": 2}
+
+
+def test_a_faculty_of_a_counted_university_is_not_counted_again(tmp_path):
+    els = [node(1, "Sapienza Università di Roma", amenity="university", wikidata="Q209344"),
+           way(2, "Sapienza Università di Roma - Facoltà di Ingegneria", 45.02, 7.0, 45.025, 7.005, amenity="university"),
+           way(3, "Politecnico", 45.03, 7.0, 45.035, 7.005, amenity="university")]
+    wd = {"Q209344": wd_entry(stmt("P2196", 50000, "2024-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd)
+    assert sorted(p["name"] for p in doc["pois"]) == ["Politecnico", "Sapienza Università di Roma"]
