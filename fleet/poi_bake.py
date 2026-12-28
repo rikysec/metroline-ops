@@ -93,6 +93,11 @@ class WikidataRefused(Exception):
     """Wikidata answered 403: the User-Agent is blocked. Stop the run; retrying would make it worse."""
 
 
+class WikidataIncomplete(Exception):
+    """Some Wikidata batches never answered (outage, deadline): the city is not baked from a partial answer, which
+    would be served for 90 days as complete. The fleet keeps the city due and publishes nothing for it."""
+
+
 OVERPASS_STATUS = "https://overpass-api.de/api/status"
 _overpass_dead = set()   # mirrors that timed out in this process: not tried again this run
 
@@ -151,7 +156,7 @@ nwr["shop"="mall"]["name"]{bb};
             if timeout > time_left():
                 raise OverpassBusy("run deadline reached before the next Overpass attempt")
             try:
-                return http_json(ep, data=body, timeout=timeout)["elements"]
+                ans = http_json(ep, data=body, timeout=timeout)
             except urllib.error.HTTPError as ex:  # pragma: no cover
                 sys.stderr.write(f"  overpass {ep} attempt {attempt + 1}: HTTP {ex.code}\n")
                 if ex.code == 400:
@@ -165,6 +170,15 @@ nwr["shop"="mall"]["name"]{bb};
                 load_errors += 1   # a read timeout is a load symptom too
                 if not primary:
                     _overpass_dead.add(ep)
+                continue
+            # A 'remark' is a runtime error (query timed out, out of memory) with a PARTIAL element list: a failure,
+            # never a city (it would be served for 90 days as complete).
+            remark = str(ans.get("remark") or "").strip() if isinstance(ans, dict) else "no JSON object"
+            if remark or not isinstance(ans.get("elements"), list):
+                sys.stderr.write(f"  overpass {ep} attempt {attempt + 1}: incomplete answer ({remark[:160] or 'no elements'})\n")
+                load_errors += 1
+                continue
+            return ans["elements"]
         if attempt < retries - 1:
             pause = 30 * (attempt + 1)
             if pause > time_left():
@@ -182,6 +196,7 @@ def wikidata(ids):
     batch = WIKIDATA_BATCH
     i = 0
     consecutive_failures = 0
+    complete = True
     while i < len(ids):
         chunk = ids[i:i + batch]
         q = ("SELECT ?item (MAX(?daily_) AS ?daily) (MAX(?annual_) AS ?annual) (MAX(?visitors_) AS ?visitors) "
@@ -195,8 +210,8 @@ def wikidata(ids):
         halved = False
         for attempt in range(5):
             if 70 > time_left():
-                sys.stderr.write("  wikidata: run deadline reached — the remaining items keep their OSM-only sizes\n")
-                return out
+                sys.stderr.write("  wikidata: run deadline reached — incomplete answer\n")
+                return out, False
             try:
                 rows = http_json(WIKIDATA, data=("query=" + urllib.parse.quote(q)).encode(), timeout=70,
                                  headers={"Accept": "application/sparql-results+json",
@@ -224,9 +239,10 @@ def wikidata(ids):
         if halved and rows is None:
             continue   # retry the same ids with the halved batch
         if rows is None:
+            complete = False
             consecutive_failures += 1
             if consecutive_failures >= 3:
-                sys.stderr.write("  wikidata: 3 consecutive failures — giving up on the rest (sizes from OSM only)\n")
+                sys.stderr.write("  wikidata: 3 consecutive failures — giving up (incomplete answer)\n")
                 break
             i += len(chunk)
             continue
@@ -245,7 +261,7 @@ def wikidata(ids):
         i += len(chunk)
         if i < len(ids):
             time.sleep(1.5)
-    return out
+    return out, complete
 
 
 def classify(t):
@@ -303,14 +319,84 @@ def norm_name(name):
     return re.sub(r"[\W_]+", "", fold(name))
 
 
+# A space, no-break space, thin space or apostrophe between digit groups is a thousands separator ('60 000', "60'000").
+_GROUP_SEP = re.compile(r"(?<=\d)[\s\u00a0\u2009\u202f'\u2019](?=\d{3}(?!\d))")
+
+
+def parse_number(v):
+    """A count as OSM or Wikidata writes it: '60,000', '60.000', '60 000' and "60'000" are all sixty thousand; '1,5' and
+    '1.5' are one and a half; '41507 (2019)', '28000;30000' and '45.000-50.000' give their first figure. None when no
+    figure is there. (The old parser read '60,000' as 60.0 and silently dropped the stadium.)"""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = _GROUP_SEP.sub("", str(v).split(";")[0].strip())
+    m = re.search(r"\d[\d.,]*", s)
+    if not m:
+        return None
+    tok = m.group(0).rstrip(".,")
+    if re.fullmatch(r"\d{1,3}(?:([.,])\d{3})(?:\1\d{3})*", tok):
+        return float(re.sub(r"[.,]", "", tok))                     # 60,000 / 60.000 / 1.200.000
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+\.\d+", tok):
+        return float(tok.replace(",", ""))                          # 1,234.5
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", tok):
+        return float(tok.replace(".", "").replace(",", "."))        # 1.234,5
+    if re.fullmatch(r"\d+(?:[.,]\d+)?", tok):
+        return float(tok.replace(",", "."))                         # 41507, 1,5, 12.25
+    return float(re.match(r"\d+", tok).group(0))
+
+
 def num(t, *keys):
     for k in keys:
+        v = parse_number(t.get(k))
+        if v is not None:
+            return v
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- lifecycle (A8)
+# Places under construction, proposed, closed or abandoned generate no trips. OSM lifecycle tags first, then the name
+# (checked on the folded name for Latin/Cyrillic and on the NFKC name for CJK, Hangul and Arabic, whose letters the
+# fold decomposes). "(formerly X)" inside a name is a renamed place, not a closed one: "бывшая №17", "سابق" stay.
+LIFECYCLE_KEYS = ("disused", "abandoned", "demolished", "razed", "removed", "destroyed", "construction", "proposed",
+                  "planned")
+CLOSED_STATUS = {"closed", "abandoned", "disused", "demolished", "construction", "proposed", "planned", "razed"}
+LIFECYCLE_NAME = re.compile(
+    r"^(?:former|abandoned|disused|demolished|defunct|closed|ehemalige[rsn]?|ancien(?:ne)?|antigu[oa]|бывш\w*|строящ\w*)\s"
+    r"|[(（\[]\s*(?:closed|former(?: station)?|abandoned|disused|demolished|defunct|planned|proposed|under construction"
+    r"|en construccion|en construction|in costruzione|em construcao|im bau|geschlossen|stillgelegt|cerrad[oa]"
+    r"|fermee?|chius[oa]|закрыт[аоы]?|строится|в стадии строительства"
+    r"|已?废弃|在建|拟建|规划\w*|筹建|停用|建设中|建設中|計画中|予定地?|공사중|폐역|폐쇄|مغلق|قيد الإنشاء)\s*[)）\]]"
+    r"|\bunder construction\b|\ben construccion\b|\bin costruzione\b|\bem construcao\b|\bstillgelegt\b"
+    r"|旧址$|跡地|قيد الإنشاء|قيد الانشاء")
+
+
+def _date_parts(v):
+    m = re.match(r"^\s*(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?", str(v or ""))
+    return tuple(int(x) for x in m.groups() if x) if m else None
+
+
+def lifecycle_reason(t, name, today=None):
+    """Why this element is not an operating place (a short reason), or None."""
+    today = today or date.today()
+    now = (today.year, today.month, today.day)
+    for k in LIFECYCLE_KEYS:
         v = t.get(k)
-        if v:
-            try:
-                return float(str(v).replace(",", ".").split()[0])
-            except ValueError:
-                pass
+        if v and v != "no":
+            return f"{k}={v}"[:40]
+    for k in ("operational_status", "status", "state"):
+        if (t.get(k) or "").lower() in CLOSED_STATUS:
+            return f"{k}={t[k]}"
+    od = _date_parts(t.get("opening_date"))
+    if od and od > now[:len(od)]:
+        return f"opening_date={t['opening_date']}"
+    for k in ("end_date", "closed_date", "demolished:date"):
+        ed = _date_parts(t.get(k))
+        if ed and ed <= now[:len(ed)]:
+            return f"{k}={t[k]}"
+    if name and (LIFECYCLE_NAME.search(fold(name)) or LIFECYCLE_NAME.search(unicodedata.normalize("NFKC", name).casefold())):
+        return "name"
     return None
 
 
@@ -333,9 +419,13 @@ def bake(city, out_dir, overrides):
         print(f"  OSM: {len(els)} elements")
 
     raws = []
+    lifecycle = 0
     for e in els:
         t = e.get("tags", {}); ty = classify(t)
         if not ty:
+            continue
+        if lifecycle_reason(t, t.get("name")):
+            lifecycle += 1
             continue
         lat = e.get("lat") or (e.get("center") or {}).get("lat"); lon = e.get("lon") or (e.get("center") or {}).get("lon")
         geom = e.get("geometry")
@@ -373,7 +463,11 @@ def bake(city, out_dir, overrides):
                          wd=t.get("wikidata"), iata=t.get("iata"), area=area, multisite=multisite,
                          capacity=num(t, "capacity", "seats"), beds=num(t, "beds", "hospital:beds")))
 
-    wd = wikidata([r["wd"] for r in raws if r["wd"] and re.match(r"^Q\d+$", r["wd"])])
+    if lifecycle:
+        print(f"  closed, planned or under construction: {lifecycle} dropped")
+    wd, complete = wikidata([r["wd"] for r in raws if r["wd"] and re.match(r"^Q\d+$", r["wd"])])
+    if not complete:
+        raise WikidataIncomplete(f"{cid}: Wikidata answered only part of the batches — nothing baked")
     print(f"  Wikidata: {len(wd)} items with data")
 
     # --- merge elements of the same institution (same wikidata id, or same key within 400 m) ---

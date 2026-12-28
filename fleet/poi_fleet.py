@@ -300,6 +300,13 @@ def main():
             note = f"wikidata refused the user agent at {c['id']} — stopping this run (fix the UA, then rerun)"
             print("  " + note, flush=True)
             break
+        except poi_bake.WikidataIncomplete as e:
+            # nothing published, the served file and its stamp stay: the city is still due and the cached Overpass
+            # answer is reused by the next run (no second query)
+            st["error"] = str(e)[:300]
+            note = f"wikidata incomplete at {c['id']} — stopping this run, the city stays due"
+            print("  " + note, flush=True)
+            break
         except Exception as e:  # noqa: BLE001
             st["error"] = f"{type(e).__name__}: {e}"[:300]
             print(f"  ERROR {st['error']}", flush=True)
