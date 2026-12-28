@@ -54,6 +54,21 @@ DEFAULT_VISITORS = {"rail_station": 3000, "hospital": 2000, "conference": 1500, 
 # building (Agraria at Grugliasco would have scored 64 000/day); real counts and overrides are never capped.
 MIN_VISITORS = 500
 AREA_CAP = {"university": 12_000, "hospital": 10_000, "mall": 40_000}
+TIER_L, TIER_M = 50_000, 12_000
+STADIUM_FACTOR = 0.3
+STUDENT_FACTOR = 0.7
+BED_FACTOR = 6
+# Plausibility ceilings on Wikidata figures (visitors a day, or the raw size). A figure above its ceiling is a unit or
+# definition error (Borivali 2 821 000 a day, a distance university's national enrolment): it is not used, and the
+# bake log flags it. The world's largest station complexes have their own, higher ceiling.
+STATION_CEILING = 1_500_000
+MEGA_HUB_CEILING = 4_000_000
+MEGA_HUBS = {"Q801447", "Q428811", "Q173919", "Q801658", "Q801694", "Q20023052", "Q20023053", "Q986105"}  # Shinjuku,
+#   Shibuya, Ikebukuro, Yokohama, Ōsaka, Umeda (2), Howrah
+DAILY_CEILING = 400_000            # an airport's or a visitor attraction's yearly count / 365
+STUDENT_CEILING = 60_000           # students at one place: above it the figure is a network or national total
+CAPACITY_CEILING = {"stadium": 160_000, "conference": 100_000}
+BEDS_CEILING = 12_000
 
 
 def http_json(url, data=None, timeout=180, headers=None):
@@ -187,35 +202,185 @@ nwr["shop"="mall"]["name"]{bb};
     raise OverpassBusy(f"Overpass unavailable after {retries} attempts ({load_errors} load errors)")
 
 
-def wikidata(ids):
-    """Size signals of the OSM elements' Wikidata items, one POST per batch, strictly serial. GROUP BY ?item with
-    MAX()/SAMPLE() so multi-valued properties do not cross-multiply the rows. A 5xx halves the batch and retries
-    the SAME ids after the back-off; ids advance only after a definitive answer or give-up for that chunk."""
-    out = {}
-    ids = sorted(set(ids))
+# ---------------------------------------------------------------------------------------------- Wikidata (A3)
+# One statement per row (p:/ps:/pq:), so the bake sees each figure with its date, precision and rank instead of the
+# MAX over all years: a closed airport at its 2018 peak, a monthly series read as a year, a ×10 typo all came from
+# MAX(). The rows are cached per item (poi_wd_rows.json.gz) and the rules below run on the cached rows, so a rule change
+# needs no new query.
+FIGURE_PROPS = ("P1373", "P3872", "P1174", "P1083", "P2196", "P6801")   # daily pax, annual pax, visitors/yr, capacity, students, beds
+ANNUAL_PROPS = ("P3872", "P1174")                                       # counts per year: a monthly series is summed
+APP_LANGS = ("ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt",
+             "ru", "sv", "th", "tr", "uk", "vi", "zh-Hans", "zh-Hant")
+WD_LABEL_LANGS = ("ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "id", "it", "ja", "ko", "nb", "no", "nl", "pl",
+                  "pt", "pt-br", "ru", "sv", "th", "tr", "uk", "vi", "zh", "zh-hans", "zh-cn", "zh-sg", "zh-hant", "zh-tw", "zh-hk")
+# P5817 "state of use" values that mean the place is gone for good. Not "proposed" or "under construction": those go
+# stale (Navi Mumbai is open and still says "proposed").
+CLOSED_USE = {"Q11639308", "Q63065035", "Q111802839", "Q56651571", "Q104664889", "Q56556915", "Q30108381", "Q4663385",
+              "Q11486291"}
+WD_RANKS = {"PreferredRank": "preferred", "NormalRank": "normal", "DeprecatedRank": "deprecated"}
+
+
+def _sparql(q):
+    return http_json(WIKIDATA, data=("query=" + urllib.parse.quote(q)).encode(), timeout=70,
+                     headers={"Accept": "application/sparql-results+json",
+                              "Content-Type": "application/x-www-form-urlencoded"})["results"]["bindings"]
+
+
+def _val(b, k):
+    v = b.get(k, {}).get("value")
+    return v if v not in (None, "") else None
+
+
+def _qid(iri):
+    return iri.rsplit("/", 1)[-1] if iri and "/entity/" in iri else None
+
+
+def _day(v):
+    """'2019-01-01T00:00:00Z' → '2019-01-01'; a blank node (unknown value) → '?'."""
+    if not v:
+        return None
+    m = re.match(r"^(-?\d{4,})-(\d{2})-(\d{2})", v)
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else "?"
+
+
+def wd_queries(chunk):
+    """The two SPARQL queries of one batch. The VALUES block is repeated inside every UNION branch: the query service
+    does not push an outer VALUES into a union, and a branch with an unbound ?item scans the whole graph (timeout)."""
+    vals = "VALUES ?item { " + " ".join("wd:" + x for x in chunk) + " } "
+    pairs = " ".join(f"(p:{p} ps:{p} '{p}')" for p in FIGURE_PROPS)
+    # rank and qualifiers inside each branch too: joined after the union, "?st wikibase:rank ?rank" was evaluated first
+    tail = ("?st wikibase:rank ?rank . "
+            "OPTIONAL { ?st pqv:P585 ?tv . ?tv wikibase:timeValue ?pit ; wikibase:timePrecision ?prec } "
+            "OPTIONAL { ?st pq:P580 ?start } OPTIONAL { ?st pq:P582 ?end } ")
+    q_st = ("SELECT ?item ?prop ?part ?val ?rank ?pit ?prec ?start ?end WHERE { "
+            "{ " + vals + "VALUES (?p ?ps ?prop) { " + pairs + " } ?item ?p ?st . ?st ?ps ?val . " + tail + "} UNION "
+            "{ " + vals + "?item wdt:P527 ?part . ?part p:P1373 ?st . ?st ps:P1373 ?val . " + tail +
+            "BIND('P1373' AS ?prop) } UNION "
+            "{ " + vals + "?part wdt:P361 ?item . ?part p:P1373 ?st . ?st ps:P1373 ?val . " + tail +
+            "BIND('P1373' AS ?prop) } }")
+    langs = ", ".join(f"'{x}'" for x in WD_LABEL_LANGS)
+    branches = [f"{{ {vals}?item wdt:{k} ?v . BIND('{k}' AS ?k) }}" for k in ("P31", "P576", "P3999", "P582", "P5817", "P238")]
+    branches.append("{ " + vals + "?item rdfs:label ?v . BIND(LANG(?v) AS ?lang) FILTER(?lang IN (" + langs + ")) "
+                    "BIND('label' AS ?k) }")
+    q_meta = "SELECT ?item ?k ?v ?lang WHERE { " + " UNION ".join(branches) + " }"
+    return q_st, q_meta
+
+
+def wd_parse(chunk, st_rows, meta_rows, fetched):
+    """The two answers of one batch → {qid: entry}; every asked id gets an entry (an empty one = no data)."""
+    out = {q: {"at": fetched, "st": [], "m": {}, "l": {}} for q in chunk}
+    seen = set()
+    for b in st_rows:
+        q = _qid(_val(b, "item"))
+        if q not in out:
+            continue
+        try:
+            v = float(_val(b, "val"))
+        except (TypeError, ValueError):
+            continue    # unknown value (blank node) or not a number
+        part = _qid(_val(b, "part"))
+        prec = _val(b, "prec")
+        row = {"p": _val(b, "prop"), "v": v, "r": WD_RANKS.get((_val(b, "rank") or "").rsplit("#", 1)[-1], "normal"),
+               "t": _day(_val(b, "pit")), "pr": int(prec) if prec and prec.isdigit() else None,
+               "s": _day(_val(b, "start")), "e": _day(_val(b, "end")), "part": part}
+        key = (q, row["p"], part, v, row["r"], row["t"], row["s"], row["e"])
+        if key in seen:
+            continue      # the P527/P361 union returns a part twice
+        seen.add(key)
+        out[q]["st"].append(row)
+    for b in meta_rows:
+        q = _qid(_val(b, "item"))
+        k, v = _val(b, "k"), _val(b, "v")
+        if q not in out or not k or v is None:
+            continue
+        if k == "label":
+            lang = _val(b, "lang")
+            if lang:
+                out[q]["l"][lang] = v
+            continue
+        if k in ("P31", "P5817"):
+            v = _qid(v) or v
+        elif k in ("P576", "P3999", "P582"):
+            v = _day(v)
+        lst = out[q]["m"].setdefault(k, [])
+        if v not in lst:
+            lst.append(v)
+    return out
+
+
+class WdCache:
+    """Wikidata rows per item, gzip JSON {qid: entry}; `at` is the fetch day. Written atomically."""
+
+    def __init__(self, path):
+        self.path, self.rows, self.dirty = path, {}, False
+        if path and os.path.exists(path):
+            try:
+                with gzip.open(path, "rt", encoding="utf-8") as f:
+                    doc = json.load(f)
+                self.rows = doc.get("items", {}) if isinstance(doc, dict) else {}
+            except (OSError, ValueError, EOFError) as ex:
+                print(f"  Wikidata cache unreadable ({ex}) — starting empty")
+                self.rows = {}
+
+    def get(self, qid, max_age_days=None, today=None):
+        e = self.rows.get(qid)
+        if e is None:
+            return None
+        if max_age_days is not None:
+            try:
+                age = ((today or date.today()) - date.fromisoformat(e.get("at", "1970-01-01"))).days
+            except ValueError:
+                return None
+            if age > max_age_days:
+                return None
+        return e
+
+    def put(self, qid, entry):
+        self.rows[qid] = entry
+        self.dirty = True
+
+    def save(self):
+        if not (self.path and self.dirty):
+            return
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with gzip.open(tmp, "wt", encoding="utf-8") as f:
+            json.dump({"schema": 1, "items": self.rows}, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, self.path)
+        self.dirty = False
+
+
+def wikidata(ids, cache=None, max_age_days=None):
+    """Rows of the OSM elements' Wikidata items: two POSTs per batch (statements with their qualifiers; classes,
+    closure dates, IATA, labels), strictly serial. Items in `cache` younger than `max_age_days` are not asked again
+    (None = any age). A 5xx halves the batch and retries the SAME ids after the back-off. Returns (rows, complete):
+    complete is False when a batch never answered or the deadline came first — the caller must not bake then."""
+    ids = sorted(set(i for i in ids if i and re.match(r"^Q\d+$", i)))
+    out, todo = {}, []
+    for q in ids:
+        e = cache.get(q, max_age_days) if cache is not None else None
+        if e is not None:
+            out[q] = e
+        else:
+            todo.append(q)
     batch = WIKIDATA_BATCH
     i = 0
     consecutive_failures = 0
     complete = True
-    while i < len(ids):
-        chunk = ids[i:i + batch]
-        q = ("SELECT ?item (MAX(?daily_) AS ?daily) (MAX(?annual_) AS ?annual) (MAX(?visitors_) AS ?visitors) "
-             "(MAX(?capacity_) AS ?capacity) (MAX(?platforms_) AS ?platforms) (MAX(?students_) AS ?students) "
-             "(MAX(?beds_) AS ?beds) (SAMPLE(?iata_) AS ?iata) WHERE { VALUES ?item { "
-             + " ".join("wd:" + x for x in chunk) + " } "
-             "OPTIONAL{?item wdt:P1373 ?daily_.} OPTIONAL{?item wdt:P3872 ?annual_.} OPTIONAL{?item wdt:P1174 ?visitors_.} "
-             "OPTIONAL{?item wdt:P1083 ?capacity_.} OPTIONAL{?item wdt:P1103 ?platforms_.} OPTIONAL{?item wdt:P2196 ?students_.} "
-             "OPTIONAL{?item wdt:P6801 ?beds_.} OPTIONAL{?item wdt:P238 ?iata_.} } GROUP BY ?item")
-        rows = None
+    fetched = str(date.today())
+    while i < len(todo):
+        chunk = todo[i:i + batch]
+        answers = None
         halved = False
         for attempt in range(5):
-            if 70 > time_left():
+            if 140 > time_left():
                 sys.stderr.write("  wikidata: run deadline reached — incomplete answer\n")
                 return out, False
             try:
-                rows = http_json(WIKIDATA, data=("query=" + urllib.parse.quote(q)).encode(), timeout=70,
-                                 headers={"Accept": "application/sparql-results+json",
-                                          "Content-Type": "application/x-www-form-urlencoded"})["results"]["bindings"]
+                q_st, q_meta = wd_queries(chunk)
+                st_rows = _sparql(q_st)
+                time.sleep(1.0)
+                answers = (st_rows, _sparql(q_meta))
                 break
             except urllib.error.HTTPError as ex:  # pragma: no cover
                 sys.stderr.write(f"  wikidata attempt {attempt + 1}: HTTP {ex.code}\n")
@@ -236,9 +401,9 @@ def wikidata(ids):
                 pause = 5 * 2 ** attempt
                 if attempt < 4 and pause <= time_left():
                     time.sleep(pause)
-        if halved and rows is None:
+        if halved and answers is None:
             continue   # retry the same ids with the halved batch
-        if rows is None:
+        if answers is None:
             complete = False
             consecutive_failures += 1
             if consecutive_failures >= 3:
@@ -247,21 +412,117 @@ def wikidata(ids):
             i += len(chunk)
             continue
         consecutive_failures = 0
-        for b in rows:
-            qid = b["item"]["value"].rsplit("/", 1)[1]
-            d = out.setdefault(qid, {})
-            for k in ("daily", "annual", "visitors", "capacity", "platforms", "students", "beds"):
-                if k in b and b[k].get("value") not in (None, ""):
-                    try:
-                        d[k] = max(d.get(k, 0.0), float(b[k]["value"]))
-                    except ValueError:
-                        pass
-            if "iata" in b and b["iata"].get("value"):
-                d["iata"] = b["iata"]["value"]
+        for q, e in wd_parse(chunk, answers[0], answers[1], fetched).items():
+            out[q] = e
+            if cache is not None:
+                cache.put(q, e)
         i += len(chunk)
-        if i < len(ids):
+        if i < len(todo):
             time.sleep(1.5)
     return out, complete
+
+
+def _ymd(d):
+    m = re.match(r"^(-?\d{4,})-(\d{2})-(\d{2})$", d or "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def _is_past(d, today):
+    """A Wikidata date on or before today; an unknown value ('?') counts as past (dissolved, date unknown)."""
+    if d == "?":
+        return True
+    t = _ymd(d)
+    return bool(t) and t <= (today.year, today.month, today.day)
+
+
+def pick_figure(rows, prop, today=None):
+    """The figure of one property, as (value, year, how) or None — never MAX over the years:
+    deprecated statements out; statements ended (P582) before today out when a current one exists; the latest year
+    by P585 (else P580) wins, preferred rank then the largest value within that year; for annual counts (P3872,
+    P1174) a year of month-precision statements is a monthly series: ≥ 6 months are summed and scaled to 12, fewer
+    are not a year; an undated statement only when nothing is dated (preferred, then the largest)."""
+    today = today or date.today()
+    s = [r for r in rows if r.get("p") == prop and r.get("r") != "deprecated" and r.get("v") is not None]
+    if not s:
+        return None
+    current = [r for r in s if not (r.get("e") and _is_past(r["e"], today))]
+    s = current or s
+
+    def when(r):
+        return _ymd(r.get("t")) or _ymd(r.get("s"))
+
+    def best(rs):
+        pref = [r for r in rs if r.get("r") == "preferred"]
+        return max(pref or rs, key=lambda r: r["v"])
+
+    dated = [r for r in s if when(r)]
+    if not dated:
+        r = best(s)
+        return (r["v"], None, "undated")
+    years = {}
+    for r in dated:
+        years.setdefault(when(r)[0], []).append(r)
+    for y in sorted(years, reverse=True):
+        rs = years[y]
+        if prop in ANNUAL_PROPS:
+            yearly = [r for r in rs if (r.get("pr") or 0) <= 9]          # year precision, or dated by P580 only
+            months = {}
+            for r in rs:
+                if (r.get("pr") or 0) >= 10 and r.get("t"):
+                    months.setdefault(_ymd(r["t"])[1], []).append(r)
+            if yearly:
+                return (best(yearly)["v"], y, "year")
+            if len(months) >= 6:
+                total = sum(best(v)["v"] for v in months.values())
+                return (total * 12 / len(months), y, f"monthly {len(months)}")
+            if len(months) == 1 and all((r.get("pr") or 0) >= 11 for r in rs):
+                return (best(rs)["v"], y, "year")                        # a yearly figure dated by its last day
+            continue          # 2-5 months of a year in progress: not a year, try the one before
+        return (best(rs)["v"], y, "year")
+    r = best(s)
+    return (r["v"], None, "undated")
+
+
+def closed_reason(entry, today=None):
+    """Why the Wikidata item says the place is gone (P576 dissolved, P3999 closed, P582 ended, P5817 state), or None."""
+    today = today or date.today()
+    m = (entry or {}).get("m", {})
+    for k in ("P3999", "P576", "P582"):
+        for d in m.get(k, []):
+            if _is_past(d, today):
+                return f"{k} {d}"
+    for v in m.get("P5817", []):
+        if v in CLOSED_USE:
+            return f"P5817 {v}"
+    return None
+
+
+def wd_facts(entry, today=None):
+    """The size signals of one item, each with the year it is for: {'daily': (v, year, how), 'annual': …,
+    'visitors', 'capacity', 'students', 'beds', 'partsDaily': (sum, [part qids]) | None, 'p31': set, 'closed': str|None,
+    'iata': str|None, 'labels': {lang: label}}."""
+    entry = entry or {}
+    rows = entry.get("st", [])
+    own = [r for r in rows if not r.get("part")]
+    f = {k: pick_figure(own, p, today) for k, p in (("daily", "P1373"), ("annual", "P3872"), ("visitors", "P1174"),
+                                                    ("capacity", "P1083"), ("students", "P2196"), ("beds", "P6801"))}
+    parts = {}
+    for r in rows:
+        if r.get("part"):
+            parts.setdefault(r["part"], []).append(r)
+    psum, pids = 0.0, []
+    for pq, prow in sorted(parts.items()):
+        fig = pick_figure(prow, "P1373", today)
+        if fig and fig[0] > 0:
+            psum += fig[0]
+            pids.append(pq)
+    f["partsDaily"] = (psum, pids) if pids else None
+    m = entry.get("m", {})
+    f["p31"] = set(m.get("P31", []))
+    f["closed"] = closed_reason(entry, today)
+    f["iata"] = (m.get("P238") or [None])[0]
+    f["labels"] = dict(entry.get("l", {}))
+    return f
 
 
 def classify(t):
@@ -400,7 +661,131 @@ def lifecycle_reason(t, name, today=None):
     return None
 
 
-def bake(city, out_dir, overrides):
+# Freight yards, marshalling yards, signal posts and depots are tagged railway=station but nobody boards there.
+STATION_NONPAX = re.compile(
+    r"сортировочн|грузов|сортувальн|调车场|编组站|货场|货运站|线路所|信号|貨物|操車場|güterbahnhof|guterbahnhof"
+    r"|rangierbahnhof|betriebsbahnhof|betriebswerk|parkeisenbahn|\bfreight\b|\bgoods\b|marshalling|smistamento"
+    r"|scalo merci|\bconcourse [a-z]\b|\brail depot\b|eisenbahnmuseum|bahnmuseum|feldbahnmuseum|railway museum")
+
+
+def name_matches(rx, name):
+    return bool(name) and bool(rx.search(fold(name)) or rx.search(unicodedata.normalize("NFKC", name).casefold()))
+
+
+def _flag(ctx, name, qid, what, value, action):
+    ctx.setdefault("flags", []).append({"name": name, "wikidata": qid, "what": what, "value": value, "action": action})
+
+
+def wd_figure(ty, f, qid, name, ctx):
+    """Visitors a day from the item's Wikidata figures: P1373 (daily), for a station the sum of its parts' P1373
+    (Shinjuku has none of its own), P3872 (passengers a year), P1174 (visitors a year). The first one under its
+    ceiling wins; a measured 0 stays 0 (the caller drops the place). (visitors, source) or (None, None)."""
+    if not f or f.get("closed"):
+        return None, None
+    cands = []
+    d = f.get("daily")
+    if d:
+        cands.append((d[0], f"P1373 {d[1] or 'undated'}"))
+    parts = f.get("partsDaily")
+    if ty == "rail_station" and parts and not (set(parts[1]) & ctx.get("station_qids", set())):
+        cands.append((parts[0], f"P1373 parts {len(parts[1])}"))     # never when a part is a POI of its own
+    a = f.get("annual")
+    if a:
+        cands.append((a[0] / 365, f"P3872 {a[1] or 'undated'}" + (" monthly" if a[2].startswith("monthly") else "")))
+    v = f.get("visitors")
+    if v:
+        cands.append((v[0] / 365, f"P1174 {v[1] or 'undated'}"))
+    for val, src in cands:
+        if ty == "rail_station":
+            ceil = MEGA_HUB_CEILING if qid in MEGA_HUBS else STATION_CEILING
+        else:
+            ceil = DAILY_CEILING
+        if val > ceil:
+            _flag(ctx, name, qid, src, round(val), f"above the {ty} ceiling {ceil}: not used")
+            continue
+        return val, src
+    return None, None
+
+
+def wd_size(f, key, ceiling, name, qid, ctx, clamp=False):
+    """A size (capacity, students, beds) from Wikidata under its ceiling; clamp=True keeps the ceiling instead."""
+    fig = (f or {}).get(key)
+    if not fig or (f or {}).get("closed"):
+        return None
+    if fig[0] > ceiling:
+        _flag(ctx, name, qid, f"{key} {fig[1] or 'undated'}", round(fig[0]),
+              f"above the ceiling {ceiling}: " + ("clamped" if clamp else "not used"))
+        return float(ceiling) if clamp else None
+    return fig[0] if fig[0] > 0 else None
+
+
+def score_place(ty, name, g, f, qid, ctx):
+    """Visitors a day of one merged place: Wikidata figure, else a size rule, else a default. g = the OSM facts of the
+    group (area, capacity, beds, iata, members), f = wd_facts of its item (or {}). Returns (visitors, source) or
+    (None, reason): None = not an attractor."""
+    v, src = wd_figure(ty, f, qid, name, ctx)
+    if v is not None:
+        return v, src
+    if ty == "airport":
+        if not (g.get("iata") or (f or {}).get("iata")):
+            return None, "no IATA code"
+        return 8000.0, "default airport (IATA, no count)"
+    if ty == "rail_station":
+        if name_matches(STATION_NONPAX, name):
+            return None, "freight, yard or signal post"
+        return float(DEFAULT_VISITORS[ty]), "default"
+    if ty in ("stadium", "conference"):
+        cap = wd_size(f, "capacity", CAPACITY_CEILING[ty], name, qid, ctx)
+        osm_cap = g.get("capacity")
+        if not cap and osm_cap and osm_cap <= CAPACITY_CEILING[ty]:
+            cap = osm_cap
+        if ty == "stadium":
+            if not cap or cap < 10_000:
+                return None, "stadium under 10 000 seats"
+            return cap * STADIUM_FACTOR, f"capacity {cap:.0f}"
+        if cap:
+            return cap * 0.3, f"capacity {cap:.0f}"
+        return float(DEFAULT_VISITORS[ty]), "default"
+    if ty == "university":
+        st = wd_size(f, "students", STUDENT_CEILING, name, qid, ctx, clamp=True)
+        if st:
+            return st * STUDENT_FACTOR, f"students {st:.0f}"
+        if g.get("area", 0) >= 5_000:
+            return g["area"] * 0.25, f"area {g['area']:.0f} m2"
+        if g.get("members", 1) >= 3:
+            return float(DEFAULT_VISITORS[ty]), "default (multi-site)"
+        return None, "small campus"
+    if ty == "hospital":
+        beds = wd_size(f, "beds", BEDS_CEILING, name, qid, ctx)
+        if not beds and g.get("beds") and g["beds"] <= BEDS_CEILING:
+            beds = g["beds"]
+        if beds:
+            return beds * BED_FACTOR, f"beds {beds:.0f}"
+        if g.get("area", 0) >= 5_000:
+            return g["area"] * 0.12, f"area {g['area']:.0f} m2"
+        return None, "small hospital"
+    if ty == "mall":
+        if g.get("area", 0) >= 10_000:
+            return g["area"] * 0.6, f"area {g['area']:.0f} m2"
+        return None, "small mall"
+    return None, "unknown type"
+
+
+def finish_visitors(ty, visitors, src):
+    """Area cap, rounding and the noise floor: the visitors a POI is served with, or None (dropped)."""
+    if src.startswith("area") and ty in AREA_CAP:
+        visitors = min(visitors, AREA_CAP[ty])
+    visitors = int(round(visitors))
+    # A place with fewer than MIN_VISITORS people a day (a heliport with a yearly count in the hundreds, a tiny
+    # clinic, a closed airport's 0) is not an attractor for a metro.
+    return visitors if visitors >= MIN_VISITORS else None
+
+
+def tier_of(visitors):
+    return "L" if visitors >= TIER_L else ("M" if visitors >= TIER_M else "S")
+
+
+def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None):
     cid, bbox = city["id"], city["bbox"]
     cache = os.path.join(out_dir, f"poi_{cid}.osm.json")
     els = None
@@ -465,10 +850,15 @@ def bake(city, out_dir, overrides):
 
     if lifecycle:
         print(f"  closed, planned or under construction: {lifecycle} dropped")
-    wd, complete = wikidata([r["wd"] for r in raws if r["wd"] and re.match(r"^Q\d+$", r["wd"])])
+    today = today or date.today()
+    rows, complete = wikidata([r["wd"] for r in raws if r["wd"]], cache=wd_cache, max_age_days=wd_max_age_days)
+    if wd_cache is not None:
+        wd_cache.save()        # the batches that answered are kept even when the city is not baked
     if not complete:
         raise WikidataIncomplete(f"{cid}: Wikidata answered only part of the batches — nothing baked")
-    print(f"  Wikidata: {len(wd)} items with data")
+    wd = {q: wd_facts(e, today) for q, e in rows.items()}
+    print(f"  Wikidata: {sum(1 for e in rows.values() if e.get('st') or e.get('m'))} items with data")
+    ctx = {"flags": [], "station_qids": {r["wd"] for r in raws if r["type"] == "rail_station" and r["wd"]}}
 
     # --- merge elements of the same institution (same wikidata id, or same key within 400 m) ---
     groups = []
@@ -519,51 +909,19 @@ def bake(city, out_dir, overrides):
             g["lon"] = sum(m["lon"] for m in g["members"]) / len(g["members"])
         ov = ov_by_wd.get(g["wd"]) or ov_by_name.get((cid, norm_name(name))) \
             or next((ov_by_name[(cid, norm_name(m["name"]))] for m in g["members"] if (cid, norm_name(m["name"])) in ov_by_name), None)
-        visitors, src = None, None
         if ov:
             visitors, src = float(ov["visitorsPerDay"]), "override"
-        elif w.get("daily"): visitors, src = w["daily"], "P1373"
-        elif w.get("annual"): visitors, src = w["annual"] / 365, "P3872"
-        elif w.get("visitors"): visitors, src = w["visitors"] / 365, "P1174"
+        else:
+            visitors, src = score_place(ty, name, {"area": g["area"], "capacity": g["capacity"], "beds": g["beds"],
+                                                   "iata": g["iata"], "members": len(g["members"])}, w, g["wd"], ctx)
         if visitors is None:
-            if ty == "airport":
-                if not (g["iata"] or w.get("iata")):
-                    dropped[ty] = dropped.get(ty, 0) + 1; continue
-                visitors, src = 8000.0, "default airport (IATA, no count)"
-            elif ty == "rail_station":
-                visitors, src = float(DEFAULT_VISITORS[ty]), "default"
-            elif ty == "stadium":
-                cap = w.get("capacity") or g["capacity"]
-                if not cap or cap < 10_000:
-                    dropped[ty] = dropped.get(ty, 0) + 1; continue
-                visitors, src = cap * 0.3, "capacity"
-            elif ty == "conference":
-                cap = w.get("capacity") or g["capacity"]
-                visitors, src = (cap * 0.3, "capacity") if cap else (float(DEFAULT_VISITORS[ty]), "default")
-            elif ty == "university":
-                if w.get("students"): visitors, src = w["students"] * 0.7, "students"
-                elif g["area"] >= 5_000: visitors, src = g["area"] * 0.25, f"area {g['area']:.0f} m2"
-                elif len(g["members"]) >= 3: visitors, src = float(DEFAULT_VISITORS[ty]), "default (multi-site)"
-                else:
-                    dropped[ty] = dropped.get(ty, 0) + 1; continue
-            elif ty == "hospital":
-                beds = w.get("beds") or g["beds"]
-                if beds: visitors, src = beds * 6, "beds"
-                elif g["area"] >= 5_000: visitors, src = g["area"] * 0.12, f"area {g['area']:.0f} m2"
-                else:
-                    dropped[ty] = dropped.get(ty, 0) + 1; continue
-            elif ty == "mall":
-                if g["area"] >= 10_000: visitors, src = g["area"] * 0.6, f"area {g['area']:.0f} m2"
-                else:
-                    dropped[ty] = dropped.get(ty, 0) + 1; continue
-        if src.startswith("area") and ty in AREA_CAP:
-            visitors = min(visitors, AREA_CAP[ty])
-        visitors = int(round(visitors))
-        # Noise floor: a place with fewer than MIN_VISITORS people a day (a heliport with a yearly count in the
-        # hundreds, a tiny clinic) is not an attractor for a metro.
-        if visitors < MIN_VISITORS:
             dropped[ty] = dropped.get(ty, 0) + 1; continue
-        tier = "L" if visitors >= 50_000 else ("M" if visitors >= 12_000 else "S")
+        visitors = finish_visitors(ty, visitors, src)
+        if visitors is None:
+            dropped[ty] = dropped.get(ty, 0) + 1; continue
+        if w.get("closed"):
+            _flag(ctx, name, g["wd"], "closed", w["closed"], "Wikidata figures not used")
+        tier = tier_of(visitors)
         pois.append(dict(id=g["id"], type=ty, name=(ov.get("name") if ov else None) or name, lat=round(g["lat"], 6), lon=round(g["lon"], 6),
                          visitorsPerDay=visitors, profile=PROFILE[ty], tier=tier, wikidata=g["wd"], source=src,
                          merged=len(g["members"]), _ov=(id(ov) if ov else None)))
@@ -595,8 +953,10 @@ def bake(city, out_dir, overrides):
     gaps = [p for p in pois if p["type"] == "rail_station" and p["source"] == "default"]
     if gaps:
         print(f"     stations without a count (default {DEFAULT_VISITORS['rail_station']}/day): " + ", ".join(p["name"] for p in gaps[:12]))
+    for fl in ctx["flags"][:40]:
+        print(f"     FLAG {fl['name'][:40]} [{fl['wikidata']}] {fl['what']} = {fl['value']}: {fl['action']}")
     return dict(cityId=cid, path=path, count=len(pois), visitorsPerDay=sum(p["visitorsPerDay"] for p in pois),
-                dropped=dropped, generated=out["generated"], osmElements=len(els))
+                dropped=dropped, generated=out["generated"], osmElements=len(els), flags=ctx["flags"])
 
 
 def main():

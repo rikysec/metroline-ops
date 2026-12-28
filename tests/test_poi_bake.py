@@ -42,8 +42,24 @@ def rel(i, name, s, w, n, e, **tags):
     return d
 
 
+def stmt(p, v, t=None, pr=9, r="normal", e=None, part=None, s=None):
+    """One Wikidata statement row as wd_parse stores it."""
+    return {"p": p, "v": float(v), "r": r, "t": t, "pr": pr if t else None, "s": s, "e": e, "part": part}
+
+
+def wd_entry(*rows, p31=(), labels=None, iata=None, closed=None, at="2026-12-01"):
+    m = {}
+    if p31:
+        m["P31"] = list(p31)
+    if iata:
+        m["P238"] = [iata]
+    if closed:
+        m.update(closed)
+    return {"at": at, "st": list(rows), "m": m, "l": dict(labels or {})}
+
+
 def bake_fixture(tmp_path, elements, wd=None, city=None, overrides=(), **kw):
-    """Bake a city from a cached Overpass answer; Wikidata answered by `wd` ({qid: facts}) without HTTP."""
+    """Bake a city from a cached Overpass answer; Wikidata answered by `wd` ({qid: wd_entry}) without HTTP."""
     city = dict(city or {"id": "testcity", "bbox": [44.9, 6.9, 45.2, 7.2]})
     with open(tmp_path / f"poi_{city['id']}.osm.json", "w") as f:
         json.dump(elements, f)
@@ -151,3 +167,132 @@ def test_a_partial_wikidata_answer_bakes_nothing(tmp_path):
     with pytest.raises(B.WikidataIncomplete):
         B.bake({"id": "testcity", "bbox": [44.9, 6.9, 45.2, 7.2]}, str(tmp_path), [])
     assert not os.path.exists(tmp_path / "poi_testcity.json.gz")
+
+
+# ------------------------------------------------------------------------------------------------ Wikidata figures (A3)
+TODAY = date(2026, 12, 28)
+
+
+def test_the_latest_year_wins_not_the_largest_value():
+    rows = [stmt("P2196", 44730, "2018-01-01", r="preferred"), stmt("P2196", 50481, "2025-01-01")]
+    assert B.pick_figure(rows, "P2196", TODAY)[:2] == (50481, 2025)
+
+
+def test_deprecated_and_ended_statements_are_not_used():
+    rows = [stmt("P1083", 120000, e="1990-01-01"), stmt("P1083", 71200), stmt("P1083", 67052),
+            stmt("P1083", 999999, r="deprecated")]
+    assert B.pick_figure(rows, "P1083", TODAY)[0] == 71200
+    assert B.pick_figure([stmt("P1083", 120000, e="1990-01-01")], "P1083", TODAY)[0] == 120000   # the only one
+
+
+def test_an_undated_statement_counts_only_when_nothing_is_dated():
+    rows = [stmt("P1373", 993300), stmt("P1373", 2050273, "2005-01-01")]
+    assert B.pick_figure(rows, "P1373", TODAY)[:2] == (2050273, 2005)
+    assert B.pick_figure([stmt("P1373", 993300), stmt("P1373", 5, r="preferred")], "P1373", TODAY)[0] == 5
+
+
+def test_a_monthly_series_is_summed_and_a_partial_year_skipped():
+    rows = [stmt("P3872", 1000, f"2025-{m:02d}-01", pr=10) for m in range(1, 13)]
+    rows += [stmt("P3872", 5000, f"2026-{m:02d}-01", pr=10) for m in range(1, 4)]       # 3 months of 2026: not a year
+    v, year, how = B.pick_figure(rows, "P3872", TODAY)
+    assert (v, year) == (12000, 2025) and how == "monthly 12"
+    rows8 = [stmt("P3872", 1000, f"2024-{m:02d}-01", pr=10) for m in range(1, 9)]
+    assert B.pick_figure(rows8, "P3872", TODAY)[0] == 12000                             # 8 months scaled to 12
+    assert B.pick_figure([stmt("P3872", 9e6, "2019-12-31", pr=11)], "P3872", TODAY)[:2] == (9e6, 2019)
+    assert B.pick_figure(rows + [stmt("P3872", 13000, "2025-01-01")], "P3872", TODAY)[0] == 13000   # yearly first
+
+
+def test_closure_signals():
+    assert B.closed_reason({"m": {"P3999": ["2019-04-06"]}}, TODAY) == "P3999 2019-04-06"
+    assert B.closed_reason({"m": {"P576": ["?"]}}, TODAY)                                   # date unknown: closed
+    assert B.closed_reason({"m": {"P582": ["2030-01-01"]}}, TODAY) is None                  # not yet
+    assert B.closed_reason({"m": {"P5817": ["Q11639308"]}}, TODAY)                          # decommissioned
+    assert B.closed_reason({"m": {"P5817": ["Q811683"]}}, TODAY) is None                    # "proposed" goes stale
+
+
+def sample_rows():
+    with open(os.path.join(ROOT, "tests", "fixtures", "poi_sparql_sample.json")) as f:
+        d = json.load(f)
+    ids = sorted({b["item"]["value"].rsplit("/", 1)[1] for b in d["st"] + d["meta"]})
+    return B.wd_parse(ids, d["st"], d["meta"], "2026-12-28")
+
+
+def test_real_answers_parse_into_dated_figures():
+    rows = sample_rows()
+    shinjuku = B.wd_facts(rows["Q801447"], TODAY)
+    assert shinjuku["daily"] is None and round(shinjuku["partsDaily"][0]) == 2117554 and len(shinjuku["partsDaily"][1]) == 5
+    chennai = B.wd_facts(rows["Q502670"], TODAY)
+    assert chennai["annual"][1] == 2022 and chennai["annual"][2] == "monthly 12" and 16e6 < chennai["annual"][0] < 17e6
+    ataturk = B.wd_facts(rows["Q86473"], TODAY)
+    assert ataturk["closed"] == "P3999 2019-04-06" and ataturk["annual"][0] == 0 and ataturk["iata"] == "ISL"
+    assert B.wd_facts(rows["Q4945508"], TODAY)["daily"][:2] == (2821000, 2017)
+    assert B.wd_facts(rows["Q16952"], TODAY)["students"][:2] == (50481, 2025)
+    assert B.wd_facts(rows["Q1266839"], TODAY)["closed"] == "P582 2010-04-30"
+    assert rows["Q782123"]["l"]["en"] == "Torino Porta Susa railway station"
+
+
+def test_wikidata_uses_the_cache_and_asks_only_for_the_rest(tmp_path, monkeypatch):
+    with open(os.path.join(ROOT, "tests", "fixtures", "poi_sparql_sample.json")) as f:
+        d = json.load(f)
+    asked = []
+
+    def fake_sparql(q):
+        asked.append(sorted(set(x for x in q.split() if x.startswith("wd:Q"))))
+        return d["st"] if "?prop" in q.split("WHERE")[0] else d["meta"]
+    monkeypatch.setattr(B, "_sparql", fake_sparql)
+    cache = B.WdCache(str(tmp_path / "wd.json.gz"))
+    cache.put("Q801447", {"at": "2026-12-20", "st": [], "m": {}, "l": {}})
+    cache.put("Q86473", {"at": "2026-01-01", "st": [], "m": {}, "l": {}})          # too old for a 30-day bake
+    rows, complete = B.wikidata(["Q801447", "Q86473", "Q502670"], cache=cache, max_age_days=30)
+    assert complete and asked == [["wd:Q502670", "wd:Q86473"], ["wd:Q502670", "wd:Q86473"]]
+    assert rows["Q801447"]["st"] == [] and rows["Q86473"]["m"]["P3999"] == ["2019-04-06"]
+    cache.save()
+    again = B.WdCache(str(tmp_path / "wd.json.gz"))
+    assert again.get("Q502670")["st"] and again.get("Q86473", 30) is not None
+    asked.clear()
+    rows, complete = B.wikidata(["Q801447", "Q86473"], cache=again, max_age_days=None)     # a rescore: any age
+    assert complete and asked == []
+
+
+def test_station_ceilings_parts_and_freight_yards(tmp_path):
+    els = [node(1, "Borivali", railway="station", wikidata="Q4945508"),
+           node(2, "新宿", lat=45.01, railway="station", wikidata="Q801447"),
+           node(3, "Big Hub", lat=45.02, railway="station", wikidata="Q9"),
+           node(4, "Hub Part", lat=45.03, railway="station", wikidata="Q91"),
+           node(5, "Москва-Сортировочная-Киевская", lat=45.04, railway="station"),
+           node(6, "東京貨物ターミナル", lat=45.05, railway="station")]
+    wd = {"Q4945508": wd_entry(stmt("P1373", 2821000, "2017-01-01")),
+          "Q801447": wd_entry(*[stmt("P1373", v, "2024-01-01", part=p) for p, v in
+                                (("Q11", 666809), ("Q12", 654492), ("Q13", 439840))]),
+          "Q9": wd_entry(stmt("P1373", 80000, "2020-01-01", part="Q91"), stmt("P1373", 70000, "2020-01-01", part="Q92")),
+          "Q91": wd_entry(stmt("P1373", 80000, "2020-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd)
+    by = {p["name"]: p for p in doc["pois"]}
+    assert by["Borivali"]["visitorsPerDay"] == 3000 and by["Borivali"]["source"] == "default"
+    assert any(f["wikidata"] == "Q4945508" and "ceiling" in f["action"] for f in r["flags"])
+    assert by["新宿"]["visitorsPerDay"] == 666809 + 654492 + 439840 and by["新宿"]["source"] == "P1373 parts 3"
+    assert by["Big Hub"]["source"] == "default"            # its part is a POI of its own: never counted twice
+    assert by["Hub Part"]["visitorsPerDay"] == 80000
+    assert "Москва-Сортировочная-Киевская" not in by and "東京貨物ターミナル" not in by
+
+
+def test_a_measured_zero_drops_the_place_and_closed_items_lend_no_figure(tmp_path):
+    els = [way(1, "Gone Mall", 45.0, 7.0, 45.003, 7.004, shop="mall", wikidata="Q1"),
+           way(2, "Old Uni", 45.01, 7.0, 45.012, 7.003, amenity="university", wikidata="Q2"),
+           node(3, "Empty Hall", lat=45.02, amenity="conference_centre", wikidata="Q3")]
+    wd = {"Q1": wd_entry(stmt("P1174", 0, "2023-01-01")),
+          "Q2": wd_entry(stmt("P2196", 40000, "2015-01-01"), closed={"P576": ["2019-01-01"]})}
+    r, doc = bake_fixture(tmp_path, els, wd)
+    by = {p["name"]: p for p in doc["pois"]}
+    assert "Gone Mall" not in by
+    assert by["Old Uni"]["source"].startswith("area")      # the dissolved institution's enrolment is not used
+    assert any(f["what"] == "closed" for f in r["flags"])
+
+
+def test_students_above_the_ceiling_are_clamped_and_flagged(tmp_path):
+    els = [node(1, "Indira Gandhi National Open University", amenity="university", wikidata="Q2028659"),
+           node(2, "x", lat=45.0005, amenity="university"), node(3, "y", lat=45.001, amenity="university")]
+    wd = {"Q2028659": wd_entry(stmt("P2196", 3000000, "2014-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd)
+    assert doc["pois"][0]["visitorsPerDay"] <= B.STUDENT_CEILING * B.STUDENT_FACTOR
+    assert any("clamped" in f["action"] for f in r["flags"])
