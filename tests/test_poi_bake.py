@@ -276,6 +276,28 @@ def test_a_pandemic_year_gives_way_to_2019():
     assert B.pick_figure([stmt("P3872", 5e6, "2019-01-01"), stmt("P3872", 0, "2020-01-01")], "P3872", TODAY)[0] == 0
     students = [stmt("P2196", 30000, "2019-01-01"), stmt("P2196", 20000, "2021-01-01")]
     assert B.pick_figure(students, "P2196", TODAY)[:2] == (20000, 2021)          # not a traffic count
+    # no 2019 statement: the last year before the pandemic counts (Ipoh: 2018 and 2021 only)
+    ipoh = [stmt("P3872", 315_673, "2018-01-01"), stmt("P3872", 34_928, "2021-01-01"), stmt("P3872", 100_050, "2020-01-01"),
+            stmt("P3872", 222_606, "2015-01-01")]
+    assert B.pick_figure(ipoh, "P3872", TODAY)[:2] == (315_673, 2018)
+    assert B.pick_figure([stmt("P3872", 9e6, "2010-01-01"), stmt("P3872", 1e5, "2021-01-01")], "P3872", TODAY)[2] \
+        == "year, pandemic year only"                                                  # 2010 is too old to stand in
+
+
+def test_an_airport_with_only_a_lockdown_year_count_takes_its_default(tmp_path):
+    els = [node(1, "Lapangan Terbang Sultan Haji Ahmad Shah", lat=45.05, lon=7.05, aeroway="aerodrome", iata="KUA",
+                wikidata="Q1"),
+           node(2, "Lapangan Terbang Lama", lat=45.06, lon=7.06, aeroway="aerodrome", iata="LMA", wikidata="Q2"),
+           node(3, "Busy International Airport", lat=45.07, lon=7.07, aeroway="aerodrome", iata="BIA", wikidata="Q3")]
+    wd = {"Q1": wd_entry(stmt("P3872", 258_816, "2018-01-01"), stmt("P3872", 20_865, "2021-01-01")),
+          "Q2": wd_entry(stmt("P3872", 60_000, "2021-01-01")),
+          "Q3": wd_entry(stmt("P3872", 9_125_000, "2021-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd, city=CITY)
+    by = {p["name"]: p for p in doc["pois"]}
+    assert by["Lapangan Terbang Sultan Haji Ahmad Shah"]["visitorsPerDay"] == round(258_816 / 365)
+    assert by["Lapangan Terbang Lama"]["visitorsPerDay"] == 2000
+    assert by["Lapangan Terbang Lama"]["source"] == "default airport (P3872 2021 only, a pandemic year)"
+    assert by["Busy International Airport"]["visitorsPerDay"] == 25000            # above its default: the count stands
 
 
 def test_closure_signals():
@@ -460,6 +482,30 @@ def test_airport_defaults_and_joint_use(tmp_path):
     assert by["평양국제비행장"]["visitorsPerDay"] == 8000
     assert by["Joint Air Base"]["visitorsPerDay"] == 10000              # passengers counted: a civil airport too
     assert "No Code Field" not in by
+
+
+def test_an_air_base_sharing_the_iata_code_does_not_take_the_civil_airport_with_it(tmp_path):
+    """Jodhpur: the civil airport and the air base share JDH and the runway; the base is the larger polygon. Zaragoza:
+    the base has its own air-base item, the civil airport a 2024 count. Each element is judged before merging."""
+    jodhpur = [way(10, "Jodhpur Airbase", 45.035, 7.03, 45.065, 7.07, aeroway="aerodrome", iata="JDH",
+                   military="airfield"),
+               way(11, "Amrita Devi Bishnoi Airport Jodhpur", 45.050, 7.045, 45.054, 7.051, aeroway="aerodrome",
+                   iata="JDH", **{"aerodrome:type": "public"})]
+    r, doc = bake_fixture(tmp_path, jodhpur, city=CITY)
+    [p] = doc["pois"]
+    assert (p["name"], p["visitorsPerDay"], p["id"]) == ("Amrita Devi Bishnoi Airport Jodhpur", 2000, "way/11")
+    assert (p["lat"], p["lon"]) == (45.052, 7.048) and r["dropped"].get("airport") == 1
+
+    zaragoza = [way(20, "Base Aérea de Zaragoza", 45.03, 7.02, 45.07, 7.08, aeroway="aerodrome", iata="ZAZ",
+                    wikidata="Q4381026"),
+                way(21, "Aeropuerto de Zaragoza", 45.046, 7.044, 45.054, 7.056, aeroway="aerodrome", iata="ZAZ",
+                    wikidata="Q704823")]
+    wd = {"Q4381026": wd_entry(p31=["Q695850"]),
+          "Q704823": wd_entry(stmt("P3872", 627_000, "2024-01-01"), p31=["Q1248784"])}
+    r, doc = bake_fixture(tmp_path, zaragoza, wd, city=CITY)
+    [p] = doc["pois"]
+    assert (p["name"], p["wikidata"], p["visitorsPerDay"]) == ("Aeropuerto de Zaragoza", "Q704823", round(627_000 / 365))
+    assert (p["lat"], p["lon"]) == (45.05, 7.05)
 
 
 def test_an_airport_mapped_as_node_and_relation_is_one_poi(tmp_path):

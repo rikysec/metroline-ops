@@ -15,12 +15,14 @@ of 28 December 2026, `rules` in every file):
   • one POI per place: elements sharing a Wikidata item within 3 km, the same institution name nearby, or the same
     name within 400 m are merged; a group sits at its LARGEST member, never at the mean of its members;
   • Wikidata figures are read per statement: the latest year by P585 (never MAX), monthly series summed, deprecated
-    and ended statements out, plausibility ceilings flagged in the log, items closed by P576/P3999/P5817 lend nothing
-    (an airport also by P582);
+    and ended statements out, a 2020/2021 traffic count replaced by a larger one of 2014-2019, plausibility ceilings
+    flagged in the log, items closed by P576/P3999/P5817 lend nothing (an airport also by P582);
   • rail stations: Wikidata, the sum of the complex's parts, or the override; otherwise 3 000/day; freight yards and
     signal posts are dropped;
   • airports: relations included, over the catalogue radius, at their largest terminal; military, heliports,
-    seaplane bases, general aviation and closed fields dropped; without a count 8 000/day (international) or 2 000;
+    seaplane bases, general aviation and closed fields dropped, each element on its own before it can be merged with
+    the civil airport sharing its IATA code; without a count 8 000/day (international) or 2 000, also when the only
+    count is from 2020 or 2021 and smaller;
   • universities: students × 0.7 (shared across the sites of an item, 40 000 at most per POI), never for open or
     distance universities; farms, observatories and research institutes are not campuses; academies capped at 4 000;
   • stadiums ≥ 10 000 seats at 0.09 × capacity; conference centres only with a capacity or a visitor count; malls
@@ -259,6 +261,7 @@ FIGURE_PROPS = ("P1373", "P3872", "P1174", "P1083", "P2196", "P6801")   # daily 
 ANNUAL_PROPS = ("P3872", "P1174")                                       # counts per year: a monthly series is summed
 TRAFFIC_PROPS = ("P1373", "P3872", "P1174")                             # passenger and visitor counts
 PANDEMIC_YEARS = (2020, 2021)                                           # … whose latest year may be a lockdown year
+PRE_PANDEMIC_FROM = 2014                                                # … then the last year from 2014 to 2019 counts
 APP_LANGS = ("ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt",
              "ru", "sv", "th", "tr", "uk", "vi", "zh-Hans", "zh-Hant")
 WD_LABEL_LANGS = ("ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "id", "it", "ja", "ko", "nb", "no", "nl", "pl",
@@ -491,8 +494,9 @@ def pick_figure(rows, prop, today=None):
     by P585 (else P580) wins, preferred rank then the largest value within that year; for annual counts (P3872,
     P1174) a year of month-precision statements is a monthly series: ≥ 6 months are summed and scaled to 12, fewer
     are not a year; an undated statement only when nothing is dated (preferred, then the largest). A traffic count
-    whose latest year is 2020 or 2021 gives way to a larger 2019 one (the pandemic years are not today's traffic),
-    unless it is 0 (a place closed then, Atatürk)."""
+    whose latest year is 2020 or 2021 gives way to a larger count of the last year before (2014-2019: the pandemic
+    years are not today's traffic), unless it is 0 (a place closed then, Atatürk); with no year before it, `how` says
+    "pandemic year only" (an airport then takes its default if that is larger)."""
     today = today or date.today()
     s = [r for r in rows if r.get("p") == prop and r.get("r") != "deprecated" and r.get("v") is not None]
     if not s:
@@ -537,11 +541,17 @@ def pick_figure(rows, prop, today=None):
         got = year_value(y)
         if got is None:
             continue
-        if prop in TRAFFIC_PROPS and y in PANDEMIC_YEARS and 2019 in years and got[0] > 0:   # 0 = closed, not a lockdown
-            before = year_value(2019)
-            if before and before[0] > got[0]:
-                # the latest count is a pandemic year (Bali 2020: a tenth of its traffic): 2019 is nearer today's
-                return (before[0], 2019, before[2] + f", {y} pandemic year skipped")
+        if prop in TRAFFIC_PROPS and y in PANDEMIC_YEARS and got[0] > 0:   # 0 = closed, not a lockdown
+            for py in sorted((x for x in years if PRE_PANDEMIC_FROM <= x < min(PANDEMIC_YEARS)), reverse=True):
+                before = year_value(py)
+                if before is None:
+                    continue
+                if before[0] > got[0]:
+                    # the latest count is a pandemic year (Bali 2020: a tenth of its traffic; Ipoh 2021): the last
+                    # year before it is nearer today's traffic
+                    return (before[0], py, before[2] + f", {y} pandemic year skipped")
+                return got
+            return (got[0], got[1], got[2] + ", pandemic year only")
         return got
     r = best(s)
     return (r["v"], None, "undated")
@@ -769,18 +779,21 @@ def wd_figure(ty, f, qid, name, ctx):
     if not f or f.get("closed"):
         return None, None
     cands = []
+    def only(fig):
+        return " (pandemic year only)" if fig[2].endswith("pandemic year only") else ""
     d = f.get("daily")
     if d:
-        cands.append((d[0], f"P1373 {d[1] or 'undated'}"))
+        cands.append((d[0], f"P1373 {d[1] or 'undated'}" + only(d)))
     parts = f.get("partsDaily")
     if ty == "rail_station" and parts and not (set(parts[1]) & ctx.get("station_qids", set())):
         cands.append((parts[0], f"P1373 parts {len(parts[1])}"))     # never when a part is a POI of its own
     a = f.get("annual")
     if a:
-        cands.append((a[0] / 365, f"P3872 {a[1] or 'undated'}" + (" monthly" if a[2].startswith("monthly") else "")))
+        cands.append((a[0] / 365, f"P3872 {a[1] or 'undated'}" + (" monthly" if a[2].startswith("monthly") else "")
+                      + only(a)))
     v = f.get("visitors")
     if v:
-        cands.append((v[0] / 365, f"P1174 {v[1] or 'undated'}"))
+        cands.append((v[0] / 365, f"P1174 {v[1] or 'undated'}" + only(v)))
     for val, src in cands:
         if ty == "rail_station":
             ceil = MEGA_HUB_CEILING if qid in MEGA_HUBS else STATION_CEILING
@@ -929,6 +942,9 @@ def score_place(ty, name, g, f, qid, ctx):
             return None, x
         default_airport = x
     v, src = wd_figure(ty, f, qid, name, ctx)
+    if v is not None and ty == "airport" and src.endswith("(pandemic year only)") and 0 < v < default_airport:
+        # Kuantan, Ipoh: a 2021 count is a tenth of the airport's traffic; without an earlier year the default is nearer
+        return default_airport, f"default airport ({src.split(' (')[0]} only, a pandemic year)"
     if v is not None:
         return v, src
     if ty == "airport":
@@ -1406,6 +1422,20 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
     print(f"  Wikidata: {sum(1 for e in rows.values() if e.get('st') or e.get('m'))} items with data")
     ctx = {"today": today, "flags": [], "station_qids": {r["wd"] for r in raws if r["type"] == "rail_station" and r["wd"]}}
 
+    # An air base, heliport or closed field sharing the IATA code (and the runway) of a civil airport must not join
+    # its group: pooled first-wins, its military tag dropped the civil airport, or the civil airport was served under
+    # the base's name and point (Jodhpur, Zaragoza). Each aerodrome element is judged on its own tags and item first.
+    pre_dropped = 0
+    civil = []
+    for r in raws:
+        if r["type"] == "airport":
+            verdict, why = airport_verdict(r["name"], r.get("tags"), wd.get(r["wd"] or "", {}), today)
+            if verdict == "drop":
+                pre_dropped += 1
+                print(f"  airport element dropped before merging: {r['name']} ({why})")
+                continue
+        civil.append(r)
+    raws = civil
     groups, dropped_multisite = merge_places(raws)
     if dropped_multisite:
         print(f"  multi-site relations without a building of their own: {dropped_multisite} dropped")
@@ -1417,7 +1447,7 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
     ctx["sites"] = sites
     ctx["network_sites"] = dict(network_sites or {})
 
-    pois, dropped = [], {}
+    pois, dropped = [], ({"airport": pre_dropped} if pre_dropped else {})
     ovs = prepare_overrides(overrides)
     matched = set()
     for g in groups:
