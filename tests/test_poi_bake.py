@@ -462,3 +462,98 @@ def test_a_faculty_of_a_counted_university_is_not_counted_again(tmp_path):
     wd = {"Q209344": wd_entry(stmt("P2196", 50000, "2024-01-01"))}
     r, doc = bake_fixture(tmp_path, els, wd)
     assert sorted(p["name"] for p in doc["pois"]) == ["Politecnico", "Sapienza Università di Roma"]
+
+
+# ------------------------------------------------------------------------------------------------ overrides (A7)
+TORINO_BOX = [45.0, 7.58, 45.13, 7.75]
+BELGRADE_BOX = [44.7, 20.3, 44.9, 20.6]
+
+
+def test_a_qid_override_stays_inside_its_own_city(tmp_path):
+    ov = [{"city": "torino", "name": "Torino Porta Susa", "wikidata": "Q801271", "visitorsPerDay": 60000}]
+    els = [node(1, "Нови Београд", lat=44.8069, lon=20.4178, railway="station", wikidata="Q801271")]
+    city = {"id": "belgrade", "bbox": BELGRADE_BOX}
+    r, doc = bake_fixture(tmp_path, els, city=city, overrides=ov,
+                          city_bboxes={"torino": TORINO_BOX, "belgrade": BELGRADE_BOX})
+    assert doc["pois"][0]["name"] == "Нови Београд" and doc["pois"][0]["visitorsPerDay"] == 3000
+    r, doc = bake_fixture(tmp_path, els, city=city, overrides=ov)          # no catalogue: the city id decides
+    assert doc["pois"][0]["visitorsPerDay"] == 3000 and r["unmatchedOverrides"] == []
+
+
+def test_an_override_applies_in_a_neighbouring_file_inside_its_city(tmp_path):
+    ov = [{"city": "torino", "name": "Torino Porta Susa", "wikidata": "Q782123", "visitorsPerDay": 60000}]
+    els = [node(1, "Torino Porta Susa", lat=45.0717, lon=7.6653, railway="station", wikidata="Q782123")]
+    r, doc = bake_fixture(tmp_path, els, city={"id": "moncalieri", "bbox": [44.95, 7.6, 45.1, 7.75]}, overrides=ov,
+                          city_bboxes={"torino": TORINO_BOX})
+    assert doc["pois"][0]["visitorsPerDay"] == 60000 and doc["pois"][0]["source"] == "override"
+
+
+def test_a_typed_override_never_lands_on_a_mall_and_a_positioned_one_is_added(tmp_path):
+    ov = [{"city": "newyork", "name": "Atlantic Terminal", "aliases": ["Atlantic Avenue–Barclays Center"],
+           "wikidata": "Q4816574", "type": "rail_station", "lat": 40.684226, "lon": -73.977234, "visitorsPerDay": 90000},
+          {"city": "newyork", "name": "Jamaica", "visitorsPerDay": 100000}]
+    els = [way(1, "Atlantic Terminal", 40.6835, -73.9780, 40.6850, -73.9760, shop="mall")]
+    r, doc = bake_fixture(tmp_path, els, city={"id": "newyork", "bbox": [40.5, -74.3, 40.95, -73.7]}, overrides=ov)
+    by = {p["id"]: p for p in doc["pois"]}
+    assert by["way/1"]["type"] == "mall" and by["way/1"]["source"].startswith("area")
+    added = by["override/newyork-atlantic-terminal"]
+    assert added["type"] == "rail_station" and added["visitorsPerDay"] == 90000 and added["wikidata"] == "Q4816574"
+    assert added["source"] == "override (added)" and added["tier"] == "L"
+    assert r["unmatchedOverrides"] == ["Jamaica"]                           # no point, no match: logged
+
+
+def test_a_positioned_override_matches_a_renamed_station_nearby(tmp_path):
+    ov = [{"city": "paris", "name": "La Défense", "type": "rail_station", "lat": 48.892222, "lon": 2.236944,
+           "visitorsPerDay": 150000}]
+    els = [node(1, "Gare de La Défense", lat=48.8918, lon=2.2380, railway="station"),
+           node(2, "La Défense", lat=48.80, lon=2.30, railway="station")]          # 11 km away: not it
+    r, doc = bake_fixture(tmp_path, els, city={"id": "paris", "bbox": [48.7, 2.1, 48.95, 2.5]}, overrides=ov)
+    by = {p["id"]: p for p in doc["pois"]}
+    assert by["node/1"]["visitorsPerDay"] == 150000 and by["node/2"]["visitorsPerDay"] == 3000
+    assert not any(p["id"].startswith("override/") for p in doc["pois"])
+
+
+def test_if_no_wikidata_lets_a_counted_station_keep_its_figure(tmp_path):
+    ov = [{"city": "testcity", "name": "Roma Termini", "visitorsPerDay": 480000, "ifNoWikidata": True},
+          {"city": "testcity", "name": "Roma Tiburtina", "visitorsPerDay": 140000, "ifNoWikidata": True}]
+    els = [node(1, "Roma Termini", railway="station", wikidata="Q1"), node(2, "Roma Tiburtina", lat=45.01, railway="station")]
+    r, doc = bake_fixture(tmp_path, els, {"Q1": wd_entry(stmt("P1373", 450000, "2019-01-01"))}, overrides=ov)
+    by = {p["name"]: p for p in doc["pois"]}
+    assert by["Roma Termini"]["visitorsPerDay"] == 450000 and by["Roma Tiburtina"]["visitorsPerDay"] == 140000
+    assert r["unmatchedOverrides"] == []
+
+
+def test_the_same_station_mapped_twice_is_one_poi(tmp_path):
+    ov = [{"city": "testcity", "name": "London Paddington", "visitorsPerDay": 100000}]
+    els = [node(1, "London Paddington", railway="station"), node(2, "Paddington", lat=45.001, railway="station"),
+           node(3, "Paddington Basin", lat=45.03, railway="station")]
+    r, doc = bake_fixture(tmp_path, els, overrides=ov)
+    assert sorted(p["name"] for p in doc["pois"]) == ["London Paddington", "Paddington Basin"]
+
+
+def test_the_shipped_overrides_are_well_formed_and_the_dead_ones_match_again():
+    with open(os.path.join(ROOT, "fleet", "poi_overrides.json")) as f:
+        raw = json.load(f)
+    ovs = B.prepare_overrides(raw)
+    assert len(ovs) == len(raw)
+    qids = [o["wikidata"] for o in raw if o.get("wikidata")]
+    assert len(qids) == len(set(qids)) and all(q.startswith("Q") for q in qids)
+    assert next(o for o in raw if o["name"] == "Torino Porta Susa")["wikidata"] == "Q782123"
+    assert all(o.get("type") for o in raw if "lat" in o)
+    # (city, name of the station in the served files of 28 Dec 2026, position) → the override that must apply
+    served = [("milano", "Milano Bovisa Politecnico", 45.5027, 9.1597, "Milano Bovisa"),
+              ("paris", "Gare Montparnasse", 48.8412, 2.3201, "Paris Montparnasse"),
+              ("paris", "Paris Gare de l'Est", 48.8768, 2.3592, "Gare de l'Est"),
+              ("madrid", "Madrid-Chamartín-Clara Campoamor", 40.4722, -3.6826, "Madrid-Chamartín"),
+              ("madrid", "Madrid-Puerta de Atocha-Almudena Grandes", 40.4065, -3.6895, "Madrid-Puerta de Atocha"),
+              ("barcelona", "Barcelona-Passeig de Gràcia", 41.3919, 2.1650, "Passeig de Gràcia"),
+              ("newyork", "New York Penn Station", 40.7506, -73.9935, "Pennsylvania Station"),
+              ("paris", "La Défense", 48.8920, 2.2380, "La Défense"),
+              ("newyork", "World Trade Center", 40.7118, -74.0110, "World Trade Center"),
+              ("newyork", "Jamaica", 40.6996, -73.8083, "Jamaica")]
+    for cid, name, lat, lon, want in served:
+        o = B.match_override(ovs, "rail_station", [name], None, lat, lon, cid, None)
+        assert o is not None and o["name"] == want, (cid, name)
+    assert B.match_override(ovs, "mall", ["Atlantic Terminal"], None, 40.6843, -73.9772, "newyork", None) is None
+    pala = next(o for o in ovs if o["name"] == "Pala Alpitour")
+    assert pala["_type"] == "stadium" and pala["_pt"]

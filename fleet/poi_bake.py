@@ -966,6 +966,84 @@ def place_airports(raws, terminals, city):
     return out
 
 
+# ---------------------------------------------------------------------------------------------- overrides (A7)
+# poi_overrides.json: hand-curated figures for hubs Wikidata leaves blank. Each entry: city, name, aliases, and
+# optionally wikidata, type, lat/lon, ifNoWikidata, note. An override applies only inside its own city's bbox (a
+# Torino QID gave a Belgrade station Porta Susa's 60 000). It matches a place of its type by Wikidata item, else by
+# name or alias; one with lat/lon matches only within 1.5 km of its point (also when one name contains the other) and,
+# when nothing matches, is ADDED as a POI of its own (id override/<slug>), so a renamed OSM station can no longer
+# silently lose a curated hub. ifNoWikidata: only when the place has no Wikidata figure. Overrides of the baked city
+# that match nothing are logged and returned (bake()['unmatchedOverrides']).
+OVERRIDE_POINT_M = 1500
+OVERRIDE_BBOX_MARGIN = 0.02     # degrees around the city's bbox
+STADIUM_WORDS = re.compile(r"stadi|stadium|arena|\bpala|palasport|velodrom|coliseum|estadio|stade\b")
+
+
+def override_type(o):
+    return o.get("type") or ("stadium" if STADIUM_WORDS.search(fold(o.get("name", ""))) else "rail_station")
+
+
+def prepare_overrides(overrides):
+    out = []
+    for i, o in enumerate(overrides or []):
+        if not isinstance(o, dict) or not o.get("city") or o.get("visitorsPerDay") is None or not o.get("name"):
+            continue
+        names = {norm_name(n) for n in [o["name"]] + list(o.get("aliases") or []) if n and norm_name(n)}
+        out.append(dict(o, _i=i, _names=names, _type=override_type(o),
+                        _pt=(float(o["lat"]), float(o["lon"])) if o.get("lat") is not None and o.get("lon") is not None else None))
+    return out
+
+
+def override_in_scope(o, lat, lon, cid, city_bboxes):
+    bb = (city_bboxes or {}).get(o["city"])
+    if bb:
+        m = OVERRIDE_BBOX_MARGIN
+        return bb[0] - m <= lat <= bb[2] + m and bb[1] - m <= lon <= bb[3] + m
+    return o["city"] == cid
+
+
+def match_override(ovs, ty, names, qid, lat, lon, cid, city_bboxes):
+    """The override for a place (its type, its names, its item, its position), or None. Item first, then names."""
+    cand = [o for o in ovs if o["_type"] == ty and override_in_scope(o, lat, lon, cid, city_bboxes)
+            and (o["_pt"] is None or meters(o["_pt"], (lat, lon)) <= OVERRIDE_POINT_M)]
+    if qid:
+        for o in cand:
+            if o.get("wikidata") == qid:
+                return o
+    nn = {norm_name(n) for n in names if n and norm_name(n)}
+    for o in cand:
+        if nn & o["_names"]:
+            return o
+    for o in cand:
+        if o["_pt"] and any(len(a) >= 4 and len(b) >= 4 and (a in b or b in a) for a in nn for b in o["_names"]):
+            return o
+    return None
+
+
+def added_override_poi(o):
+    slug = re.sub(r"[^a-z0-9]+", "-", fold(o["name"]).encode("ascii", "ignore").decode()).strip("-") or f"n{o['_i']}"
+    v = int(round(float(o["visitorsPerDay"])))
+    ty = o["_type"]
+    return dict(id=f"override/{o['city']}-{slug}", type=ty, name=o["name"], lat=round(o["_pt"][0], 6),
+                lon=round(o["_pt"][1], 6), visitorsPerDay=v, profile=PROFILE[ty], tier=tier_of(v),
+                wikidata=o.get("wikidata"), source="override (added)", merged=0)
+
+
+def dedupe_stations(pois):
+    """A station at the default within 300 m of a counted station whose name contains its name, or the reverse
+    ('Paddington' next to 'London Paddington'), is the same station mapped twice."""
+    counted = [p for p in pois if p["type"] == "rail_station" and p["source"] != "default"]
+    out = []
+    for p in pois:
+        if p["type"] == "rail_station" and p["source"] == "default":
+            a = norm_name(p["name"])
+            if any(meters((c["lat"], c["lon"]), (p["lat"], p["lon"])) < 300 and len(a) >= 4
+                   and (a in norm_name(c["name"]) or norm_name(c["name"]) in a) for c in counted):
+                continue
+        out.append(p)
+    return out
+
+
 MERGE_NAME_M = 400              # the same place mapped twice: same name within 400 m
 MERGE_KEY_M = {"university": 1500, "hospital": 400}   # same institution name (faculties of one university)
 MERGE_QID_M = 3000              # same Wikidata item: one site within 3 km; farther apart they are separate sites
@@ -1053,7 +1131,8 @@ def network_index(docs, far_m=50_000, site_m=MERGE_QID_M):
     return out
 
 
-def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None, network_sites=None):
+def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None, network_sites=None,
+         city_bboxes=None):
     cid, bbox = city["id"], city["bbox"]
     cache = os.path.join(out_dir, f"poi_{cid}.osm.json")
     els = None
@@ -1146,11 +1225,8 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
     ctx["network_sites"] = dict(network_sites or {})
 
     pois, dropped = [], {}
-    ov_by_wd = {o["wikidata"]: o for o in overrides if o.get("wikidata")}
-    ov_by_name = {}
-    for o in overrides:
-        for n in [o.get("name")] + o.get("aliases", []):
-            if n: ov_by_name[(o["city"], norm_name(n))] = o
+    ovs = prepare_overrides(overrides)
+    matched = set()
     for g in groups:
         ty = g["type"]; w = wd.get(g["wd"] or "", {})
         name = g["name"]
@@ -1159,8 +1235,12 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         # and Mines Paris 168 km away)
         if ty in ("university", "hospital") and len(g["members"]) > 1:
             name = min((m["name"] for m in g["members"]), key=lambda n: (len(institution_key(n)), len(n)))
-        ov = ov_by_wd.get(g["wd"]) or ov_by_name.get((cid, norm_name(name))) \
-            or next((ov_by_name[(cid, norm_name(m["name"]))] for m in g["members"] if (cid, norm_name(m["name"])) in ov_by_name), None)
+        ov = match_override(ovs, ty, [name] + [m["name"] for m in g["members"]], g["wd"], g["lat"], g["lon"], cid,
+                            city_bboxes)
+        if ov is not None:
+            matched.add(ov["_i"])
+            if ov.get("ifNoWikidata") and wd_figure(ty, w, g["wd"], name, {})[0] is not None:
+                ov = None     # Wikidata has a figure: the override steps back
         if ov:
             visitors, src = float(ov["visitorsPerDay"]), "override"
         else:
@@ -1180,7 +1260,7 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         tier = tier_of(visitors)
         pois.append(dict(id=g["id"], type=ty, name=(ov.get("name") if ov else None) or name, lat=round(g["lat"], 6), lon=round(g["lon"], 6),
                          visitorsPerDay=visitors, profile=PROFILE[ty], tier=tier, wikidata=g["wd"], source=src,
-                         merged=len(g["members"]), _ov=(id(ov) if ov else None), _key=g["key"]))
+                         merged=len(g["members"]), _ov=(ov["_i"] if ov else None), _key=g["key"]))
     # Two groups that resolved to the SAME override are the same place mapped twice (node + area far apart,
     # "Paddington" + "London Paddington"): keep the first, drop the rest.
     seen_ov, deduped = set(), []
@@ -1191,7 +1271,18 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
                 continue
             seen_ov.add(key)
         deduped.append(p)
-    pois = absorb_faculties(deduped)
+    unmatched = []
+    for o in ovs:
+        if o["city"] != cid or o["_i"] in matched:
+            continue
+        if o["_pt"]:
+            deduped.append(added_override_poi(o))
+            print(f"  override added (no OSM match): {o['name']} {o['visitorsPerDay']}/day")
+        else:
+            unmatched.append(o["name"])
+    if unmatched:
+        print(f"  OVERRIDES THAT MATCH NOTHING ({len(unmatched)}): " + ", ".join(unmatched))
+    pois = dedupe_stations(absorb_faculties(deduped))
     for p in pois:
         p.pop("_key", None)
     pois.sort(key=lambda p: -p["visitorsPerDay"])
@@ -1214,7 +1305,8 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
     for fl in ctx["flags"][:40]:
         print(f"     FLAG {fl['name'][:40]} [{fl['wikidata']}] {fl['what']} = {fl['value']}: {fl['action']}")
     return dict(cityId=cid, path=path, count=len(pois), visitorsPerDay=sum(p["visitorsPerDay"] for p in pois),
-                dropped=dropped, generated=out["generated"], osmElements=len(els), flags=ctx["flags"])
+                dropped=dropped, generated=out["generated"], osmElements=len(els), flags=ctx["flags"],
+                unmatchedOverrides=unmatched)
 
 
 def main():

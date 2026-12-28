@@ -2,7 +2,8 @@
   {
     "city": "torino",
     "name": "Torino Porta Susa",
-    "wikidata": "Q801271",
+    "wikidata": "Q782123",
+    "type": "rail_station",
     "visitorsPerDay": 60000,
     "note": "RFI/GTT: ~25 M pax/anno; Wikidata senza P1373"
   },
@@ -55,6 +56,10 @@
   {
     "city": "milano",
     "name": "Milano Bovisa",
+    "aliases": [
+      "Milano Bovisa Politecnico"
+    ],
+    "wikidata": "Q801180",
     "visitorsPerDay": 25000
   },
   {
@@ -75,6 +80,11 @@
   {
     "city": "paris",
     "name": "Paris Montparnasse",
+    "aliases": [
+      "Gare Montparnasse",
+      "Paris-Montparnasse"
+    ],
+    "wikidata": "Q631114",
     "visitorsPerDay": 150000
   },
   {
@@ -95,6 +105,10 @@
   {
     "city": "madrid",
     "name": "Madrid-Chamartín",
+    "aliases": [
+      "Madrid-Chamartín-Clara Campoamor",
+      "Chamartín"
+    ],
     "visitorsPerDay": 60000
   },
   {
@@ -110,11 +124,20 @@
   {
     "city": "barcelona",
     "name": "Passeig de Gràcia",
+    "aliases": [
+      "Barcelona-Passeig de Gràcia"
+    ],
+    "wikidata": "Q800446",
     "visitorsPerDay": 50000
   },
   {
     "city": "newyork",
     "name": "Pennsylvania Station",
+    "aliases": [
+      "New York Penn Station",
+      "Penn Station"
+    ],
+    "wikidata": "Q54451",
     "visitorsPerDay": 600000
   },
   {
@@ -137,6 +160,15 @@
   {
     "city": "torino",
     "name": "Pala Alpitour",
+    "aliases": [
+      "Palasport Olimpico",
+      "PalaOlimpico",
+      "Pala Olimpico"
+    ],
+    "wikidata": "Q1393382",
+    "type": "stadium",
+    "lat": 45.041667,
+    "lon": 7.652222,
     "visitorsPerDay": 4000
   },
   {
@@ -252,8 +284,10 @@
     "name": "Gare de l'Est",
     "aliases": [
       "Paris-Est",
-      "Paris Est"
+      "Paris Est",
+      "Paris Gare de l'Est"
     ],
+    "wikidata": "Q757180",
     "visitorsPerDay": 100000
   },
   {
@@ -262,6 +296,10 @@
     "aliases": [
       "La Défense - Grande Arche"
     ],
+    "wikidata": "Q2661251",
+    "type": "rail_station",
+    "lat": 48.892222,
+    "lon": 2.236944,
     "visitorsPerDay": 150000
   },
   {
@@ -351,7 +389,8 @@
       "Atocha",
       "Madrid Atocha",
       "Madrid-Atocha Cercanías",
-      "Atocha Cercanías"
+      "Atocha Cercanías",
+      "Madrid-Puerta de Atocha-Almudena Grandes"
     ],
     "visitorsPerDay": 300000
   },
@@ -386,6 +425,10 @@
     "aliases": [
       "Atlantic Avenue–Barclays Center"
     ],
+    "wikidata": "Q4816574",
+    "type": "rail_station",
+    "lat": 40.684226,
+    "lon": -73.977234,
     "visitorsPerDay": 90000
   },
   {
@@ -394,6 +437,10 @@
     "aliases": [
       "Jamaica Station"
     ],
+    "wikidata": "Q11310077",
+    "type": "rail_station",
+    "lat": 40.699722,
+    "lon": -73.807778,
     "visitorsPerDay": 100000
   },
   {
@@ -403,6 +450,10 @@
       "WTC Cortlandt",
       "World Trade Center Transportation Hub"
     ],
+    "wikidata": "Q2001751",
+    "type": "rail_station",
+    "lat": 40.711787,
+    "lon": -74.010525,
     "visitorsPerDay": 70000
   },
   {
