@@ -17,14 +17,16 @@ Order of work: never-baked cities by rank first, then the ones whose bake is old
 After each city the file is moved atomically into the served folder and poi_cities.json is regenerated, so the app
 sees every city as soon as it is done. A busy Overpass (429/503/504/timeouts on every attempt) or a refused Wikidata
 User-Agent ends the run early: the next run tries again. The run never schedules work past its deadline (the bake
-reads `poi_bake.DEADLINE`), so the agent's timeout never kills it mid-city. Standard library only.
+reads `poi_bake.DEADLINE`), so the agent's timeout never kills it mid-city. An Overpass 'remark' (a partial answer)
+twice for one city skips that city only. A city that failed in the last day goes after the others. Standard library
+only.
 
 Caches (STATE/poi_work): the raw Overpass answer of every city (poi_<id>.osm.json.gz, kept OSM_KEEP_DAYS = 200 days,
 longer than the refresh, reused by a bake for OSM_REUSE_DAYS = 14) and the Wikidata rows per item (poi_wd_rows.json.gz,
 re-asked after WD_MAX_AGE_DAYS = 30). --rescore rebuilds every city that has a cached Overpass answer (or the --only
 ids) with the current rules: no Overpass query at all, Wikidata only for items missing from the cache, no cache ever
-deleted; the refresh clock (osmAt, the date of the Overpass answer) does not move. A partial Wikidata answer or an
-Overpass 'remark' publishes nothing: the city stays due. Each run first adopts newer stamps of the served catalogue
+deleted; the refresh clock (osmAt, the date of the Overpass answer) does not move. A partial Wikidata answer (which
+stops the run) or an Overpass 'remark' (which skips the city) publishes nothing: the city stays due. Each run first adopts newer stamps of the served catalogue
 (written by fleet/poi_rescore.py), so a rescore of the served files is not undone by the next catalogue write.
 
 Paths: fleet/mtl_paths.py (env set by the agent: METROLINE_OPS_STATE, default ~/mtld/state; METROLINE_DATA, default
@@ -256,15 +258,20 @@ def build_queue(cities, state, only, refresh_days, max_cities):
             raise SystemExit(f"--only: unknown city ids {unknown}")
         return [known[w] for w in want]
     cs = state["cities"]
+
+    def failed_today(c):
+        # a city that failed in the last day goes after the others (never-baked and stale alike): a city whose
+        # query always times out must not head every run
+        st = cs.get(c["id"], {})
+        return 1 if st.get("error") and days_since(st.get("last_attempt", "")) < 1 else 0
     never = [c for c in cities if not cs.get(c["id"], {}).get("generated")]
-    # a city that failed is retried after the others, at most once a day
-    never.sort(key=lambda c: (1 if cs.get(c["id"], {}).get("error") and days_since(cs[c["id"]].get("last_attempt", "")) < 1 else 0,
-                              c.get("rank", 10**6)))
+    never.sort(key=lambda c: (failed_today(c), c.get("rank", 10**6)))
+
     def clock(c):     # the date of the Overpass answer, else the bake stamp
         st = cs.get(c["id"], {})
         return st.get("osmAt") or st["generated"]
     stale = sorted((c for c in cities if cs.get(c["id"], {}).get("generated") and days_since(clock(c)) >= refresh_days),
-                   key=clock)
+                   key=lambda c: (failed_today(c), clock(c)))
     return (never + stale)[:max_cities]
 
 
@@ -374,6 +381,11 @@ def main():
             note = f"overpass busy at {c['id']} — stopping this run"
             print("  " + note, flush=True)
             break
+        except poi_bake.OverpassIncomplete as e:
+            # a partial answer (remark) twice for this city: nothing published, the city stays due, the run goes on
+            st["error"] = str(e)[:300]
+            print(f"  {st['error']} — skipped, the city stays due", flush=True)
+            continue
         except poi_bake.WikidataRefused as e:
             st["error"] = str(e)[:300]
             note = f"wikidata refused the user agent at {c['id']} — stopping this run (fix the UA, then rerun)"

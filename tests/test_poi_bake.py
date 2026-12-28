@@ -144,14 +144,76 @@ def test_an_overpass_remark_is_a_failure_not_a_city(monkeypatch):
         return {"elements": [node(1, "half", railway="station")],
                 "remark": 'runtime error: Query timed out in "query" at line 3 after 61 seconds.'}
     monkeypatch.setattr(B, "http_json", fake)
-    with pytest.raises(B.OverpassBusy):
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    with pytest.raises(B.OverpassIncomplete):
         B.overpass([44.9, 6.9, 45.2, 7.2])
-    assert len(calls) >= 2                                   # retried, never returned the partial list
+    assert calls == B.OVERPASS                    # asked once more on the other mirror, never returned the partial list
+
+
+def test_a_remark_on_the_primary_is_asked_again_on_the_mirror(monkeypatch):
+    calls = []
+
+    def fake(url, data=None, timeout=0, headers=None):
+        calls.append(url)
+        if url == B.OVERPASS[0]:
+            return {"elements": [node(1, "half", railway="station")], "remark": "runtime error: out of memory"}
+        return {"elements": [node(1, "full", railway="station"), node(2, "second", railway="station")]}
+    monkeypatch.setattr(B, "http_json", fake)
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    assert [e["id"] for e in B.overpass([44.9, 6.9, 45.2, 7.2])] == [1, 2] and calls == B.OVERPASS
 
 
 def test_overpass_returns_the_elements_of_a_clean_answer(monkeypatch):
     monkeypatch.setattr(B, "http_json", lambda *a, **k: {"elements": [node(1, "ok", railway="station")]})
     assert [e["id"] for e in B.overpass([44.9, 6.9, 45.2, 7.2])] == [1]
+
+
+@pytest.mark.parametrize("code", [429, 503, 504])
+def test_a_busy_overpass_is_retried_on_both_mirrors_then_stops_the_run(monkeypatch, code):
+    """The HTTPError branch has no answer to read: it goes on to the mirror and the back-off, then OverpassBusy (an
+    UnboundLocalError here used to look like a per-city error, and the run went on hammering a server saying 429)."""
+    calls, pauses = [], []
+
+    def busy(url, data=None, timeout=0, headers=None):
+        calls.append(url)
+        raise urllib.error.HTTPError(url, code, "busy", {}, None)
+    monkeypatch.setattr(B, "http_json", busy)
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    monkeypatch.setattr(B.time, "sleep", pauses.append)
+    with pytest.raises(B.OverpassBusy, match="3 attempts"):
+        B.overpass([44.9, 6.9, 45.2, 7.2])
+    assert calls == B.OVERPASS * 3 and pauses == [30, 60]
+
+
+def test_a_busy_primary_falls_back_to_the_mirror(monkeypatch):
+    def primary_busy(url, data=None, timeout=0, headers=None):
+        if url == B.OVERPASS[0]:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        return {"elements": [node(7, "from the mirror", railway="station")]}
+    monkeypatch.setattr(B, "http_json", primary_busy)
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    assert [e["id"] for e in B.overpass([44.9, 6.9, 45.2, 7.2])] == [7]
+
+
+def test_a_broken_mirror_is_not_asked_again_and_a_400_is_a_bug(monkeypatch):
+    calls = []
+
+    def fake(url, data=None, timeout=0, headers=None):
+        calls.append(url)
+        if url == B.OVERPASS[1]:
+            raise urllib.error.HTTPError(url, 500, "broken", {}, None)
+        raise urllib.error.HTTPError(url, 504, "busy", {}, None)
+    monkeypatch.setattr(B, "http_json", fake)
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    with pytest.raises(B.OverpassBusy):
+        B.overpass([44.9, 6.9, 45.2, 7.2])
+    assert calls == B.OVERPASS + [B.OVERPASS[0]] * 2
+
+    def bad_query(url, data=None, timeout=0, headers=None):
+        raise urllib.error.HTTPError(url, 400, "bad request", {}, None)
+    monkeypatch.setattr(B, "http_json", bad_query)
+    with pytest.raises(RuntimeError, match="400"):
+        B.overpass([44.9, 6.9, 45.2, 7.2])
 
 
 def test_wikidata_reports_an_incomplete_answer(monkeypatch):

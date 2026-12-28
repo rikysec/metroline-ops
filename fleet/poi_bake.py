@@ -118,6 +118,11 @@ class OverpassBusy(Exception):
     back later, not hammer the mirror."""
 
 
+class OverpassIncomplete(Exception):
+    """Overpass answered twice with a 'remark' (the query timed out or ran out of memory on the server): the element
+    list is partial. A failure of this city only: nothing is baked, the city stays due and the run goes on."""
+
+
 class WikidataRefused(Exception):
     """Wikidata answered 403: the User-Agent is blocked. Stop the run; retrying would make it worse."""
 
@@ -190,11 +195,13 @@ def overpass(bbox, retries=3, abox=None):
     """One request per city: tags + bounds only ("out tags bb qt"). Measured on the exact selection: the runtime is
     the bbox selection, not the output, and geometry doubles the bytes for nothing (the footprint estimate below
     uses the bounds). [timeout:60][maxsize:128 MiB]: the dispatcher admits a query only if its declared budget is
-    at most half of what is free, so the defaults (180 s / 512 MiB) get 504 under load. Returns the element list
-    or raises OverpassBusy (never returns None)."""
+    at most half of what is free, so the defaults (180 s / 512 MiB) get 504 under load. Returns the element list,
+    or raises OverpassBusy (429/503/504/timeouts on every attempt: stop the run) or OverpassIncomplete (a partial
+    answer twice: skip this city); never returns None."""
     q, big = overpass_query(bbox, abox)
     body = ("data=" + urllib.parse.quote(q)).encode()
     load_errors = 0
+    remarks = 0
     for attempt in range(retries):
         overpass_wait_for_slot()
         for ep in OVERPASS:
@@ -208,7 +215,7 @@ def overpass(bbox, retries=3, abox=None):
                 raise OverpassBusy("run deadline reached before the next Overpass attempt")
             try:
                 ans = http_json(ep, data=body, timeout=timeout)
-            except urllib.error.HTTPError as ex:  # pragma: no cover
+            except urllib.error.HTTPError as ex:
                 sys.stderr.write(f"  overpass {ep} attempt {attempt + 1}: HTTP {ex.code}\n")
                 if ex.code == 400:
                     raise RuntimeError("Overpass rejected the query (400) — a bug, not load")
@@ -216,18 +223,23 @@ def overpass(bbox, retries=3, abox=None):
                     load_errors += 1
                 elif not primary:
                     _overpass_dead.add(ep)
-            except Exception as ex:  # pragma: no cover
+                continue      # the next mirror, then the back-off: there is no answer to read
+            except Exception as ex:
                 sys.stderr.write(f"  overpass {ep} attempt {attempt + 1}: {ex}\n")
                 load_errors += 1   # a read timeout is a load symptom too
                 if not primary:
                     _overpass_dead.add(ep)
                 continue
             # A 'remark' is a runtime error (query timed out, out of memory) with a PARTIAL element list: a failure,
-            # never a city (it would be served for 90 days as complete).
-            remark = str(ans.get("remark") or "").strip() if isinstance(ans, dict) else "no JSON object"
-            if remark or not isinstance(ans.get("elements"), list):
-                sys.stderr.write(f"  overpass {ep} attempt {attempt + 1}: incomplete answer ({remark[:160] or 'no elements'})\n")
-                load_errors += 1
+            # never a city (it would be served for 90 days as complete). It is asked once more (the other mirror, or
+            # the next attempt), then it is this city's failure, not the run's: OverpassIncomplete.
+            remark = (str(ans.get("remark") or "").strip() or ("" if isinstance(ans.get("elements"), list) else "no elements")) \
+                if isinstance(ans, dict) else "no JSON object"
+            if remark:
+                sys.stderr.write(f"  overpass {ep} attempt {attempt + 1}: incomplete answer ({remark[:160]})\n")
+                remarks += 1
+                if remarks >= 2:
+                    raise OverpassIncomplete(f"Overpass answered a partial result twice ({remark[:160]})")
                 continue
             return ans["elements"]
         if attempt < retries - 1:

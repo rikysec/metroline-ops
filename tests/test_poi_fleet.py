@@ -124,20 +124,26 @@ def test_a_partial_answer_publishes_nothing_and_the_city_stays_due(host, monkeyp
     monkeypatch.setattr(B.time, "sleep", lambda s: None)
     monkeypatch.setattr(F.time, "sleep", lambda s: None)
     monkeypatch.setattr(B, "overpass_wait_for_slot", lambda *a, **k: 0.0)
+    monkeypatch.setattr(B, "_overpass_dead", set())
     asked = []
 
-    def overpass_with_remark(url, data=None, timeout=0, headers=None):
+    def remark_for_alpha(url, data=None, timeout=0, headers=None):
+        # the first city (alpha) gets a partial answer on both mirrors; the next ones get a clean answer
         asked.append(url)
-        return {"elements": ELEMENTS[:1], "remark": "runtime error: Query timed out"}
-    monkeypatch.setattr(B, "http_json", overpass_with_remark)
+        if len(asked) <= 2:
+            return {"elements": ELEMENTS[:1], "remark": "runtime error: Query timed out"}
+        return {"elements": ELEMENTS}
+    monkeypatch.setattr(B, "http_json", remark_for_alpha)
     monkeypatch.setattr(sys, "argv", ["poi_fleet.py", "--cities", str(host.tmp / "cities.json"),
                                       "--overrides", str(host.tmp / "overrides.json"), "--budget-minutes", "30"])
     assert F.main() == 0
     st = state_of(host)
-    assert "overpass" in st["alpha"]["error"].lower() and st["alpha"]["generated"] == old[:10] + "T00:00:00Z"
+    assert "partial" in st["alpha"]["error"].lower() and st["alpha"]["generated"] == old[:10] + "T00:00:00Z"
     assert (host.data / "poi_alpha.json.gz").read_bytes() == before
     assert not (host.work / "poi_alpha.osm.json.gz").exists()                     # a remark is never cached
-    assert asked and "error" not in st.get("beta", {})                           # the run stopped at alpha
+    # a remark skips the city, not the run: beta and gamma are baked with one request each
+    assert len(asked) == 4 and "error" not in st["beta"] and st["beta"]["generated"] > old
+    assert st["gamma"]["count"] == 2
 
     # Wikidata incomplete: the Overpass answer is cached, nothing is published, the city stays due
     write_gz(host.work / "poi_alpha.osm.json.gz",
@@ -149,6 +155,48 @@ def test_a_partial_answer_publishes_nothing_and_the_city_stays_due(host, monkeyp
     assert "wikidata" in st["alpha"]["error"].lower() and st["alpha"]["generated"] == old[:10] + "T00:00:00Z"
     assert (host.data / "poi_alpha.json.gz").read_bytes() == before
     assert (host.work / "poi_alpha.osm.json.gz").exists()                          # reused by the next run
+
+
+def test_a_busy_overpass_stops_the_run_after_one_city(host, monkeypatch):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = iso(now - timedelta(days=120))
+    for cid in ("alpha", "beta", "gamma"):
+        seed(host, cid, old)
+    assert host("--adopt-only").returncode == 0
+    F = load_fleet(host, monkeypatch)
+    B = F.poi_bake
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    monkeypatch.setattr(F.time, "sleep", lambda s: None)
+    monkeypatch.setattr(B, "overpass_wait_for_slot", lambda *a, **k: 0.0)
+    monkeypatch.setattr(B, "_overpass_dead", set())
+    asked = []
+
+    def rate_limited(url, data=None, timeout=0, headers=None):
+        asked.append(url)
+        raise B.urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+    monkeypatch.setattr(B, "http_json", rate_limited)
+    monkeypatch.setattr(sys, "argv", ["poi_fleet.py", "--cities", str(host.tmp / "cities.json"),
+                                      "--overrides", str(host.tmp / "overrides.json"), "--budget-minutes", "30"])
+    assert F.main() == 0
+    st = state_of(host)
+    assert "unavailable" in st["alpha"]["error"] and len(asked) == 3 * len(B.OVERPASS)
+    assert "last_attempt" not in st["beta"] and "last_attempt" not in st["gamma"]   # nobody else was asked
+    summary = json.loads((host.state / "poi_fleet_summary.json").read_text())
+    assert "overpass busy at alpha" in summary["last_note"]
+
+
+def test_a_city_that_failed_today_goes_after_the_others(host, monkeypatch):
+    F = load_fleet(host, monkeypatch)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old, older = iso(now - timedelta(days=100)), iso(now - timedelta(days=130))
+    state = {"cities": {
+        "alpha": {"generated": older, "osmAt": older, "error": "Overpass answered a partial result twice",
+                  "last_attempt": iso(now - timedelta(hours=3))},
+        "beta": {"generated": old, "osmAt": old},
+        "gamma": {"generated": older, "error": "old failure", "last_attempt": iso(now - timedelta(days=3))}}}
+    assert [c["id"] for c in F.build_queue(host.cities, state, None, 90, 35)] == ["gamma", "beta", "alpha"]
+    state["cities"]["alpha"]["last_attempt"] = iso(now - timedelta(days=2))     # a day later it is first again
+    assert [c["id"] for c in F.build_queue(host.cities, state, None, 90, 35)][0] == "alpha"
 
 
 def test_a_bake_passes_the_city_centre_radius_and_country(host, monkeypatch):
