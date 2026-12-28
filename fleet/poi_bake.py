@@ -45,7 +45,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
@@ -1215,23 +1215,78 @@ def network_index(docs, far_m=50_000, site_m=MERGE_QID_M):
     return out
 
 
-def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None, network_sites=None,
-         city_bboxes=None):
-    cid, bbox = city["id"], city["bbox"]
-    cache = os.path.join(out_dir, f"poi_{cid}.osm.json")
-    els = None
-    if os.path.exists(cache):
+class NoOsmCache(Exception):
+    """A rebuild without Overpass (rescore) found no cached Overpass answer for the city."""
+
+
+def osm_cache_paths(out_dir, cid):
+    """(current, legacy): poi_<id>.osm.json.gz = {fetched, query, elements}; poi_<id>.osm.json = the bare element list
+    of the first fleet (its modification time is when it was fetched)."""
+    return os.path.join(out_dir, f"poi_{cid}.osm.json.gz"), os.path.join(out_dir, f"poi_{cid}.osm.json")
+
+
+def _iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_osm_cache(out_dir, cid):
+    """(elements, fetched ISO time, query version) of the cached Overpass answer, or None (absent or unreadable:
+    never deleted here, a new answer replaces it)."""
+    cur, legacy = osm_cache_paths(out_dir, cid)
+    if os.path.exists(cur):
         try:
-            els = json.load(open(cache)); print(f"  OSM: {len(els)} elements (cached)")
-        except (ValueError, OSError) as ex:
-            print(f"  OSM cache unreadable ({ex}) — refetching")
-            os.remove(cache)
+            with gzip.open(cur, "rt", encoding="utf-8") as f:
+                doc = json.load(f)
+            if isinstance(doc, dict) and isinstance(doc.get("elements"), list):
+                return doc["elements"], doc.get("fetched") or _iso(os.path.getmtime(cur)), int(doc.get("query") or 1)
+        except (OSError, ValueError, EOFError) as ex:
+            print(f"  OSM cache unreadable ({ex})")
+    if os.path.exists(legacy):
+        try:
+            with open(legacy) as f:
+                els = json.load(f)
+            if isinstance(els, list):
+                return els, _iso(os.path.getmtime(legacy)), 1
+        except (OSError, ValueError) as ex:
+            print(f"  OSM cache unreadable ({ex})")
+    return None
+
+
+def save_osm_cache(out_dir, cid, els, fetched):
+    cur, legacy = osm_cache_paths(out_dir, cid)
+    os.makedirs(out_dir, exist_ok=True)
+    with gzip.open(cur + ".tmp", "wt", encoding="utf-8") as f:
+        json.dump({"fetched": fetched, "query": QUERY_VERSION, "elements": els}, f, separators=(",", ":"))
+    os.replace(cur + ".tmp", cur)
+    if os.path.exists(legacy):
+        os.remove(legacy)         # superseded by the answer just written
+
+
+def age_days(iso, now=None):
+    try:
+        t = datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return float("inf")
+    return ((now or datetime.now(timezone.utc)) - t).total_seconds() / 86400
+
+
+def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None, network_sites=None,
+         city_bboxes=None, osm_max_age_days=14, overpass_allowed=True, out_path=None):
+    """Bake one city into out_dir/poi_<id>.json.gz (or out_path). city = {id, bbox[, lat, lon, radiusKm, country]}.
+    The cached Overpass answer is reused when it is at most osm_max_age_days old (None = any age); with
+    overpass_allowed=False (a rescore) the cache is the only source and NoOsmCache is raised without one."""
+    cid, bbox = city["id"], city["bbox"]
+    cached = load_osm_cache(out_dir, cid)
+    els = None
+    if cached and (osm_max_age_days is None or not overpass_allowed or age_days(cached[1]) <= osm_max_age_days):
+        els, fetched, qv = cached
+        print(f"  OSM: {len(els)} elements (cached {fetched}, query v{qv})")
+    elif not overpass_allowed:
+        raise NoOsmCache(f"{cid}: no cached Overpass answer")
     if els is None:
         els = overpass(bbox, abox=airport_box(city))   # raises OverpassBusy when the mirrors are saturated
-        os.makedirs(out_dir, exist_ok=True)
-        with open(cache + ".tmp", "w") as f:
-            json.dump(els, f)
-        os.replace(cache + ".tmp", cache)
+        fetched = _iso(time.time())
+        save_osm_cache(out_dir, cid, els, fetched)
         print(f"  OSM: {len(els)} elements")
 
     raws, terminals = [], []
@@ -1379,9 +1434,9 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
     for p in pois:
         p.pop("_key", None)
     pois.sort(key=lambda p: -p["visitorsPerDay"])
-    out = dict(cityId=cid, generated=str(date.today()), schemaVersion=1, rules=RULES_VERSION,
+    out = dict(cityId=cid, generated=str(date.today()), schemaVersion=1, rules=RULES_VERSION, osmDate=fetched[:10],
                source="OpenStreetMap (Overpass) + Wikidata; curated by tools/ghsl-bake/poi_bake.py", pois=pois)
-    path = os.path.join(out_dir, f"poi_{cid}.json.gz")
+    path = out_path or os.path.join(out_dir, f"poi_{cid}.json.gz")
     with gzip.open(path, "wt", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     by_type = {}
@@ -1399,7 +1454,7 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         print(f"     FLAG {fl['name'][:40]} [{fl['wikidata']}] {fl['what']} = {fl['value']}: {fl['action']}")
     return dict(cityId=cid, path=path, count=len(pois), visitorsPerDay=sum(p["visitorsPerDay"] for p in pois),
                 dropped=dropped, generated=out["generated"], osmElements=len(els), flags=ctx["flags"],
-                unmatchedOverrides=unmatched)
+                unmatchedOverrides=unmatched, osmFetched=fetched)
 
 
 def main():

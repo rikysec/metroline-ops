@@ -5,7 +5,7 @@ the catalogue the app reads (poi_cities.json) up to date. Designed to be called 
 time budget; it is resumable, idempotent and polite to Overpass/Wikidata.
 
     python3 fleet/poi_fleet.py [--budget-minutes 50] [--max-cities 35] [--refresh-days 90] [--only id,id]
-                               [--adopt-only] [--allow-catalogue-shrink]
+                               [--adopt-only] [--allow-catalogue-shrink] [--rescore]
 
 Served poi_<city>.json.gz files the state does not know (a seeded folder) are adopted first, with the bake stamp they
 were served with: the 'generated' of the served poi_cities.json, else the file's own date, else its modification time
@@ -18,6 +18,14 @@ After each city the file is moved atomically into the served folder and poi_citi
 sees every city as soon as it is done. A busy Overpass (429/503/504/timeouts on every attempt) or a refused Wikidata
 User-Agent ends the run early: the next run tries again. The run never schedules work past its deadline (the bake
 reads `poi_bake.DEADLINE`), so the agent's timeout never kills it mid-city. Standard library only.
+
+Caches (STATE/poi_work): the raw Overpass answer of every city (poi_<id>.osm.json.gz, kept OSM_KEEP_DAYS = 200 days,
+longer than the refresh, reused by a bake for OSM_REUSE_DAYS = 14) and the Wikidata rows per item (poi_wd_rows.json.gz,
+re-asked after WD_MAX_AGE_DAYS = 30). --rescore rebuilds every city that has a cached Overpass answer (or the --only
+ids) with the current rules: no Overpass query at all, Wikidata only for items missing from the cache, no cache ever
+deleted; the refresh clock (osmAt, the date of the Overpass answer) does not move. A partial Wikidata answer or an
+Overpass 'remark' publishes nothing: the city stays due. Each run first adopts newer stamps of the served catalogue
+(written by fleet/poi_rescore.py), so a rescore of the served files is not undone by the next catalogue write.
 
 Paths: fleet/mtl_paths.py (env set by the agent: METROLINE_OPS_STATE, default ~/mtld/state; METROLINE_DATA, default
 ~/mtld/data/demand — the folder Caddy serves as /demand/).
@@ -43,7 +51,10 @@ WORK = os.path.join(STATE, "poi_work")
 STATE_FILE = os.path.join(STATE, "poi_fleet.json")
 SUMMARY_FILE = os.path.join(STATE, "poi_fleet_summary.json")
 CATALOGUE_SCHEMA = 1
-OSM_CACHE_DAYS = 14          # raw Overpass answers are kept this long (rebake after an override edit is free)
+OSM_KEEP_DAYS = 200          # raw Overpass answers are kept longer than the refresh period (a rescore needs them)
+OSM_REUSE_DAYS = 14          # … and reused by a bake for this long (rebake after an override edit is free)
+WD_MAX_AGE_DAYS = 30         # Wikidata rows per item are re-asked after this many days (a rescore takes any age)
+WD_CACHE = "poi_wd_rows.json.gz"
 SLEEP_BETWEEN_CITIES_S = 60  # Overpass dispatcher penalty is capped at 60 s: a fixed floor between queries keeps the slot clean
 CITY_RESERVE_S = 12 * 60     # a city is not started with less than this left: one worst-case Overpass round
 
@@ -150,14 +161,55 @@ def write_summary(state, cities, note):
 
 
 def prune_osm_cache():
+    """Overpass answers older than OSM_KEEP_DAYS (and stray .tmp files) go; a rescore run never calls this."""
     try:
-        cutoff = time.time() - OSM_CACHE_DAYS * 86400
+        cutoff = time.time() - OSM_KEEP_DAYS * 86400
         for name in os.listdir(WORK):
             p = os.path.join(WORK, name)
-            if (name.endswith(".osm.json") and os.path.getmtime(p) < cutoff) or name.endswith(".tmp"):
+            if ((name.endswith(".osm.json") or name.endswith(".osm.json.gz")) and os.path.getmtime(p) < cutoff) \
+                    or name.endswith(".tmp"):
                 os.remove(p)
     except FileNotFoundError:
         pass
+
+
+def cached_city_ids(cities):
+    return [c["id"] for c in cities if any(os.path.exists(x) for x in poi_bake.osm_cache_paths(WORK, c["id"]))]
+
+
+def reconcile_served(cities, state):
+    """A served catalogue entry newer than the state (fleet/poi_rescore.py rewrote the file) is adopted: its stamp,
+    count and visitors; the refresh clock osmAt keeps the date of the Overpass answer. Returns the adopted ids."""
+    served = served_catalogue()
+    out = []
+    for c in cities:
+        e = served.get(c["id"]) or {}
+        st = state["cities"].setdefault(c["id"], {})
+        gen = e.get("generated")
+        if not _is_iso(gen) or not st.get("generated") or gen <= st["generated"]:
+            continue
+        st.setdefault("osmAt", st["generated"])
+        st.update(generated=gen, count=e.get("count"), visitorsPerDay=e.get("visitorsPerDay"))
+        out.append(c["id"])
+    return out
+
+
+def network_sites_from_served(cities):
+    """poi_bake.network_index over the served files (network items: one enrolment shared by its sites)."""
+    def docs():
+        for c in cities:
+            p = os.path.join(DATA, f"poi_{c['id']}.json.gz")
+            try:
+                with gzip.open(p, "rt", encoding="utf-8") as f:
+                    yield json.load(f)
+            except (OSError, ValueError, EOFError):
+                continue
+    return poi_bake.network_index(docs())
+
+
+def bake_city(c):
+    return {"id": c["id"], "bbox": c["bbox"], "lat": c.get("lat"), "lon": c.get("lon"), "radiusKm": c.get("radiusKm"),
+            "country": c.get("country")}
 
 
 def adopt_served_files(cities, state):
@@ -208,8 +260,11 @@ def build_queue(cities, state, only, refresh_days, max_cities):
     # a city that failed is retried after the others, at most once a day
     never.sort(key=lambda c: (1 if cs.get(c["id"], {}).get("error") and days_since(cs[c["id"]].get("last_attempt", "")) < 1 else 0,
                               c.get("rank", 10**6)))
-    stale = sorted((c for c in cities if cs.get(c["id"], {}).get("generated") and days_since(cs[c["id"]]["generated"]) >= refresh_days),
-                   key=lambda c: cs[c["id"]]["generated"])
+    def clock(c):     # the date of the Overpass answer, else the bake stamp
+        st = cs.get(c["id"], {})
+        return st.get("osmAt") or st["generated"]
+    stale = sorted((c for c in cities if cs.get(c["id"], {}).get("generated") and days_since(clock(c)) >= refresh_days),
+                   key=clock)
     return (never + stale)[:max_cities]
 
 
@@ -225,6 +280,9 @@ def main():
     ap.add_argument("--adopt-only", action="store_true", help="adopt the served files into the state and stop")
     ap.add_argument("--allow-catalogue-shrink", action="store_true",
                     help="let poi_cities.json drop cities (or baked cities) the served one lists")
+    ap.add_argument("--rescore", action="store_true",
+                    help="rebuild the cities with a cached Overpass answer (or --only) with the current rules: no "
+                         "Overpass, Wikidata only for missing items, no cache deleted, refresh clock unchanged")
     a = ap.parse_args()
 
     os.makedirs(WORK, exist_ok=True)
@@ -238,6 +296,10 @@ def main():
     if adopted:
         write_json_atomic(STATE_FILE, state)
         print(f"adopted {len(adopted)} served POI files into the state", flush=True)
+    newer = reconcile_served(cities, state)
+    if newer:
+        write_json_atomic(STATE_FILE, state)
+        print(f"adopted the newer served stamp of {len(newer)} cities (rescored files)", flush=True)
 
     if a.adopt_only:
         write_json_atomic(STATE_FILE, state)
@@ -258,8 +320,19 @@ def main():
         print(f"catalogue: {n}/{len(cities)} baked")
         return 0
 
-    queue = build_queue(cities, state, a.only, a.refresh_days, a.max_cities)
+    if a.rescore:
+        cached = set(cached_city_ids(cities))
+        if a.only:
+            queue = build_queue(cities, state, a.only, a.refresh_days, a.max_cities)
+        else:
+            queue = [c for c in cities if c["id"] in cached]
+    else:
+        queue = build_queue(cities, state, a.only, a.refresh_days, a.max_cities)
     deadline = time.time() + a.budget_minutes * 60
+    wd_cache = poi_bake.WdCache(os.path.join(WORK, WD_CACHE))
+    network = network_sites_from_served(cities)
+    bboxes = {c["id"]: c["bbox"] for c in cities}
+    unmatched, flags = {}, 0
     poi_bake.DEADLINE = deadline + 5 * 60   # in-flight retries may spill a little past the budget, never past the agent's timeout
     done, note, refused = [], "", ""
 
@@ -275,21 +348,27 @@ def main():
 
     state["last_run"] = now_iso()
     touched_network = False
+    reserve = 3 * 60 if a.rescore else CITY_RESERVE_S
     for c in queue:
         if touched_network:
             time.sleep(SLEEP_BETWEEN_CITIES_S)   # the inter-city floor applies whatever the previous outcome was
             touched_network = False
-        if time.time() > deadline - CITY_RESERVE_S:
+        if time.time() > deadline - reserve:
             note = f"budget exhausted after {len(done)} cities"; break
         st = state["cities"].setdefault(c["id"], {})
         st["last_attempt"] = now_iso()
-        cache = os.path.join(WORK, f"poi_{c['id']}.osm.json")
-        if a.only and os.path.exists(cache):
-            os.remove(cache)   # a forced rebake must not reuse a stale Overpass answer
-        touched_network = not os.path.exists(cache)
+        # a forced rebake (--only) asks Overpass again; the old answer is replaced, never deleted first
+        reuse = None if a.rescore else (0 if a.only else OSM_REUSE_DAYS)
+        cached = poi_bake.load_osm_cache(WORK, c["id"])
+        touched_network = not a.rescore and not (cached and poi_bake.age_days(cached[1]) <= reuse)
         print(f"== {c['id']} (rank {c.get('rank')}, {c.get('name')}, {c.get('country')})", flush=True)
         try:
-            r = poi_bake.bake({"id": c["id"], "bbox": c["bbox"]}, WORK, overrides)
+            r = poi_bake.bake(bake_city(c), WORK, overrides, wd_cache=wd_cache,
+                              wd_max_age_days=None if a.rescore else WD_MAX_AGE_DAYS, network_sites=network,
+                              city_bboxes=bboxes, osm_max_age_days=reuse, overpass_allowed=not a.rescore)
+        except poi_bake.NoOsmCache as e:
+            print(f"  skipped: {e}", flush=True)
+            continue
         except poi_bake.OverpassBusy as e:
             st["error"] = str(e)[:300]
             note = f"overpass busy at {c['id']} — stopping this run"
@@ -310,8 +389,6 @@ def main():
         except Exception as e:  # noqa: BLE001
             st["error"] = f"{type(e).__name__}: {e}"[:300]
             print(f"  ERROR {st['error']}", flush=True)
-            if isinstance(e, (ValueError, OSError)) and os.path.exists(cache):
-                os.remove(cache)   # a corrupt cached answer must not fail the city for 14 days
             continue
         if not r:
             st["error"] = "bake produced nothing"
@@ -320,7 +397,11 @@ def main():
         dst = os.path.join(DATA, f"poi_{c['id']}.json.gz")
         os.replace(src, dst)   # same volume (both under ~/mtld): an atomic rename, never a half-written served file
         st.update(generated=now_iso(), count=r["count"], visitorsPerDay=r["visitorsPerDay"], osmElements=r["osmElements"],
-                  dropped=r["dropped"], bytes=os.path.getsize(dst))
+                  dropped=r["dropped"], bytes=os.path.getsize(dst), osmAt=r.get("osmFetched") or now_iso(),
+                  rules=poi_bake.RULES_VERSION, flags=len(r.get("flags") or []))
+        if r.get("unmatchedOverrides"):
+            unmatched[c["id"]] = r["unmatchedOverrides"]
+        flags += len(r.get("flags") or [])
         st.pop("error", None)
         st.pop("adopted", None)
         done.append(c["id"])
@@ -328,13 +409,20 @@ def main():
         write_json_atomic(STATE_FILE, state)
         catalogue()
 
+    wd_cache.save()
     if not note:
-        note = f"{len(done)} baked" if queue else "nothing due"
+        note = (f"{len(done)} rescored" if a.rescore else f"{len(done)} baked") if queue else "nothing due"
+    if flags:
+        note += f"; {flags} Wikidata figures flagged"
+    if unmatched:
+        note += "; overrides matching nothing: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in unmatched.items())
+        print("  overrides matching nothing: " + json.dumps(unmatched, ensure_ascii=False), flush=True)
     write_json_atomic(STATE_FILE, state)
     baked = catalogue()
     if refused:
         note += "; " + refused
-    prune_osm_cache()
+    if not a.rescore:
+        prune_osm_cache()
     s = write_summary(state, cities, note)
     print(f"run: {note}; catalogue {baked if baked is not None else 'NOT rewritten'}/{len(cities)} baked; "
           f"failed {s['failed']}", flush=True)

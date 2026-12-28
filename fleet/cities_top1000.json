@@ -8611,7 +8611,9 @@
       "country": "IN",
       "lat": 19.23114,
       "lon": 82.54826,
-      "population": 1220946,
+      "population": 36945,
+      "populationGeoNames": 1220946,
+      "populationNote": "GeoNames gives the town the population of Nabarangpur district (1 220 946); 36 945 is the 2011 census figure of the town. Rank kept.",
       "radiusKm": 15,
       "bbox": [
         19.0964,
@@ -19955,7 +19957,9 @@
       "country": "PK",
       "lat": 31.97386,
       "lon": 72.33109,
-      "population": 538344,
+      "population": 57374,
+      "populationGeoNames": 538344,
+      "populationNote": "GeoNames gives this town (Sahiwal, Sargodha District) the population of Sahiwal, Sahiwal District (sahiwal-pk); 57 374 is the 2023 census figure of this town. Rank kept.",
       "radiusKm": 12,
       "bbox": [
         31.8661,
@@ -20359,6 +20363,7 @@
       "lat": 24.89843,
       "lon": 88.52844,
       "population": 527571,
+      "populationNote": "This point is a village in Niamatpur Upazila (Naogaon); the GeoNames population 527 571 is that of Mohammadpur thana in Dhaka. No published figure for the village: population left as listed. Dropping or moving the entry needs the grid, heritage and POI catalogues together (--allow-catalogue-shrink).",
       "radiusKm": 12,
       "bbox": [
         24.7906,
