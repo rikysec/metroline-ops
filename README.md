@@ -327,6 +327,71 @@ the 40 000/day cap each (Shenzhen: 211 malls ≈ 3.1 M visitors/day), a share of
 but worth a per-category sanity pass. Relations spanning more than 1.5 km (multi-site campuses, hospital trusts)
 never anchor a POI on their own.
 
+### POI rules 2 (after the POI audit of 28 December 2026)
+
+Every file says `"rules": 2` and `"osmDate"` (the day of its Overpass answer). What changed, in `fleet/poi_bake.py`:
+
+* **One POI per place.** Elements sharing a Wikidata item within 3 km, the same institution name nearby or the same
+  name within 400 m are merged, and the group sits at its largest member (never the mean of distant members). A
+  multi-site relation joins a group only inside its own box, and only for universities and hospitals.
+* **Wikidata figures by date.** Statements are read with their rank and qualifiers: the latest year by P585 (never
+  the maximum over the years), a monthly series summed and scaled to 12 months, ended and deprecated statements out.
+  Ceilings (logged as flags): a station above 1.5 M a day (4 M for the listed mega-hubs), an airport or attraction
+  above 400 000, a university above 60 000 students (clamped), 160 000 seats, 12 000 beds. An item closed by P576,
+  P3999, P5817 or a "former …" class lends no figure (the POI stays on OSM evidence) unless a later figure or an
+  "in use" state says otherwise; airports read closure strictly (P582 too) and are dropped.
+* **Stations** at the 3 000 default take the sum of their parts' P1373 (P527/P361: Shinjuku 2.1 M) when no part is a
+  POI of its own; freight yards and signal posts are dropped; a default station within 300 m of a counted one with
+  the same name is the same station.
+* **Airports** come from relations too, over the catalogue radius (not just the box), and sit at their largest
+  terminal. An IATA code is not proof: air bases, heliports, seaplane bases, general aviation, runway stands and
+  closed fields are dropped (OSM tags, Wikidata class, name) unless a recent passenger count says otherwise. Without
+  a count: 8 000 a day with evidence of international traffic, else 2 000.
+* **Universities**: 0.7 × students, shared across the sites of the item (in the city, or across the fleet for a
+  network), at most 40 000 a day per POI. Open and distance universities get no student scoring; farms, observatories
+  and research institutes are not campuses; academies and military schools without a count are capped at 4 000.
+* **Stadiums** ≥ 10 000 seats at 0.09 × capacity (about 41 events a year at 80 % of capacity over 365 days).
+  Conference centres only with a capacity or a yearly visitor count. Malls ≥ 10 000 m², the same mall mapped twice
+  (same name once generic words are gone, within 250 m, or two malls within 30 m) counted once, airport terminals,
+  concourses and wholesale markets out, the 40 000 cap kept.
+* **Lifecycle**: OSM lifecycle prefixes and status tags, opening and end dates, and names marking a place as closed,
+  former, planned or under construction in several languages.
+* **Numbers**: `60,000`, `60.000`, `60 000` and `60'000` are all 60 000.
+* **Overrides** (`fleet/poi_overrides.json`, curated hub figures): an entry applies only inside its own city's box,
+  by Wikidata item then by name or alias, to its `type` (default: a station, or a stadium by name); with `lat`/`lon`
+  it must be within 1.5 km, and is added as a POI (`override/<city>-<slug>`) when nothing matches. `ifNoWikidata`
+  keeps a measured figure. Entries matching nothing are listed in the run summary.
+* **`names`**: optional `{language: name}` for the app's languages, from OSM `name:<lang>`, else the Wikidata label,
+  only where it differs from `name`. Schema stays 1.
+* **Robustness**: an Overpass `remark` (a timeout inside a 200 answer) is a failure, and an incomplete Wikidata answer
+  publishes nothing: the city stays due and is retried.
+
+Caches (`~/mtld/state/poi_work`): the Overpass answer of each city (`poi_<id>.osm.json.gz`, kept 200 days, reused by
+a bake for 14) and the Wikidata rows per item (`poi_wd_rows.json.gz`, asked again after 30 days). The refresh clock
+is the date of the Overpass answer (`osmAt` in the state), so a rebuild without Overpass never postpones a refresh.
+
+**Rebuilding without Overpass.** `fleet/poi_fleet.py --rescore` rebakes every city that has a cached Overpass answer
+(or the `--only` ids) with the current rules: no Overpass, Wikidata only for missing items, no cache deleted, no
+pruning. `fleet/poi_rescore.py` does the same for the served files themselves, from what a served POI carries (type,
+name, position, item, the figure its `source` names) plus Wikidata; what needs OSM again (relation airports, the
+radius box, terminals, `name:<lang>`, lifecycle tags, footprints of places an override used to size) comes with the
+next bake. It works only on the files or folder named, backs up every file it rewrites
+(`~/mtld/state/poi_rescore/<stamp>/backup/`), writes atomically, skips files already at rules 2 (`--force` rescores
+them; same content, no write), leaves a city untouched when one of its items could not be fetched, and updates
+`count`, `visitorsPerDay` and `generated` in `poi_cities.json` (a new `generated` makes the app download the file
+again). The next fleet run adopts those stamps and keeps the refresh clock. Dry run first, then the real run:
+
+```
+deploy-dati.sh --comando '{"id": "poi-rescore-dry", "nonce": "2026-12-28a", "cmd": ["python3",
+  "fleet/poi_rescore.py", "--served", "--dry-run", "--budget-minutes", "50"], "timeout_minutes": 60}'
+deploy-dati.sh --comando '{"id": "poi-rescore", "nonce": "2026-12-28a", "cmd": ["python3",
+  "fleet/poi_rescore.py", "--served", "--budget-minutes", "50"], "timeout_minutes": 60}'
+```
+
+The report (per city: count and visitors before and after, the biggest changes, dropped and added POIs, flags,
+overrides matching nothing) is `report.txt` / `report.json` in the run's folder under `~/mtld/state/poi_rescore/`.
+Restore: copy the backup folder's files back into the served folder.
+
 Fair-use note: the OSM wiki asks heavy or commercial users to self-host Overpass. The fleet stays well inside the
 "does not disturb" envelope; if the daily volume ever has to grow, the plan is a self-hosted Overpass with regional
 extracts rather than more load on the public mirrors.
@@ -527,7 +592,7 @@ One-shot commands: `--only id,id` rebuilds those cities from Wikidata now (still
 ```
 demand/poi_cities.json                 catalogue (compact JSON, ~200 KB): id, name, names, country, lat, lon, radiusKm,
                                        population, rank, generated (null = not baked yet), count, visitorsPerDay
-demand/poi_<id>.json.gz                one per baked city (schemaVersion 1)
+demand/poi_<id>.json.gz                one per baked city (schemaVersion 1, rules 2, osmDate; POIs may carry `names`)
 demand/heritage_cities.json            heritage catalogue (layer, stamp, per-city generated/coverage/share_c3_A), compact JSON, ~110 KB
 demand/heritage_<id>.json.gz           heritage layer of a city, 0.1-3.3 KB (schemaVersion 1, "The heritage layer" above)
 demand/cities.json                     GHSL catalogue (CityInfo): the 8 hand-baked cities + every city baked by the GHSL fleet
@@ -607,6 +672,12 @@ reminder about a quiet repository (every run of its hour), the test alert, the r
 a local server (fresh query string or the exact address, the `Age` header, browser User-Agent, no redirect
 followed, a bounded read) and that the probe reads public addresses only. `tests/test_probe_workflow.py`: the
 workflow file (schedule, no permissions, no secret, no third-party action).
+
+`tests/test_poi_bake.py`, `tests/test_poi_fleet.py` and `tests/test_poi_rescore.py` run offline (Overpass and
+Wikidata replaced by fakes, a real SPARQL answer as a fixture): number parsing, lifecycle, figures by date and their
+ceilings, closures, station parts, airports, universities, merging, overrides, malls, names, a remark or a partial
+Wikidata answer keeping the city due, the caches and `--rescore`, and the served-file rescore (dry run, backups,
+idempotence, missing items, only the named files).
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use
