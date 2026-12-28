@@ -786,27 +786,46 @@ def test_the_shipped_overrides_are_well_formed_and_the_dead_ones_match_again():
         raw = json.load(f)
     ovs = B.prepare_overrides(raw)
     assert len(ovs) == len(raw)
-    qids = [o["wikidata"] for o in raw if o.get("wikidata")]
-    assert len(qids) == len(set(qids)) and all(q.startswith("Q") for q in qids)
+    keys = [(o["city"], o["wikidata"]) for o in raw if o.get("wikidata")]
+    assert len(keys) == len(set(keys))
     assert next(o for o in raw if o["name"] == "Torino Porta Susa")["wikidata"] == "Q782123"
+    assert not any(o.get("wikidata") == "Q801271" for o in raw)                    # the Belgrade station
     assert all(o.get("type") for o in raw if "lat" in o)
-    # (city, name of the station in the served files of 28 Dec 2026, position) → the override that must apply
-    served = [("milano", "Milano Bovisa Politecnico", 45.5027, 9.1597, "Milano Bovisa"),
-              ("paris", "Gare Montparnasse", 48.8412, 2.3201, "Paris Montparnasse"),
-              ("paris", "Paris Gare de l'Est", 48.8768, 2.3592, "Gare de l'Est"),
-              ("madrid", "Madrid-Chamartín-Clara Campoamor", 40.4722, -3.6826, "Madrid-Chamartín"),
-              ("madrid", "Madrid-Puerta de Atocha-Almudena Grandes", 40.4065, -3.6895, "Madrid-Puerta de Atocha"),
-              ("barcelona", "Barcelona-Passeig de Gràcia", 41.3919, 2.1650, "Passeig de Gràcia"),
-              ("newyork", "New York Penn Station", 40.7506, -73.9935, "Pennsylvania Station"),
-              ("paris", "La Défense", 48.8920, 2.2380, "La Défense"),
-              ("newyork", "World Trade Center", 40.7118, -74.0110, "World Trade Center"),
-              ("newyork", "Jamaica", 40.6996, -73.8083, "Jamaica")]
-    for cid, name, lat, lon, want in served:
-        o = B.match_override(ovs, "rail_station", [name], None, lat, lon, cid, None)
-        assert o is not None and o["name"] == want, (cid, name)
+    # (city, served name, item, OSM id, position in the files of 28 Dec 2026) → (override name, figure)
+    served = [("milano", "Milano Bovisa Politecnico", "Q801180", "node/9635608901", 45.5027, 9.1597,
+               "Milano Bovisa Politecnico", 25000),
+              ("paris", "Gare Montparnasse", "Q631114", "node/65331500", 48.8412, 2.3201, "Gare Montparnasse", 192247),
+              ("paris", "Paris Gare de l'Est", "Q757180", "node/2506241285", 48.8768, 2.3592, "Paris Gare de l'Est",
+               118773),
+              ("madrid", "Madrid-Chamartín-Clara Campoamor", None, "node/9821007500", 40.4722, -3.6826,
+               "Madrid-Chamartín-Clara Campoamor", 121644),
+              ("madrid", "Madrid-Puerta de Atocha-Almudena Grandes", None, "node/1", 40.4065, -3.6895,
+               "Madrid-Puerta de Atocha", 300000),
+              ("barcelona", "Barcelona-Passeig de Gràcia", "Q800446", "node/7201979113", 41.3919, 2.1650,
+               "Barcelona-Passeig de Gràcia", 50000),
+              ("newyork", "New York Penn Station", None, "node/2", 40.7506, -73.9935, "Pennsylvania Station", 600000),
+              ("paris", "La Défense", None, "node/3", 48.8920, 2.2380, "La Défense", 241643),
+              ("newyork", "World Trade Center", None, "node/4", 40.7118, -74.0110, "World Trade Center", 73251),
+              ("newyork", "Jamaica", None, "node/5", 40.6996, -73.8083, "Jamaica", 100000)]
+    for cid, name, qid, osm, lat, lon, want, v in served:
+        o = B.match_override(ovs, "rail_station", [name], qid, lat, lon, cid, None, ids=[osm])
+        assert o is not None and (o["name"], o["visitorsPerDay"]) == (want, v), (cid, name)
     assert B.match_override(ovs, "mall", ["Atlantic Terminal"], None, 40.6843, -73.9772, "newyork", None) is None
     pala = next(o for o in ovs if o["name"] == "Pala Alpitour")
     assert pala["_type"] == "stadium" and pala["_pt"]
+    # no stadium override keeps the retired 0.3 factor: each is at most 0.09 × a 80 000-seat stadium
+    assert all(o["visitorsPerDay"] <= 0.09 * 80_000 for o in ovs if o["_type"] == "stadium")
+
+
+def test_the_curated_hubs_carry_their_source():
+    with open(os.path.join(ROOT, "fleet", "poi_overrides.json")) as f:
+        raw = json.load(f)
+    curated = [o for o in raw if o.get("action")]
+    assert len(curated) == 143 and sum(o["action"] == "add" for o in curated) == 9
+    for o in curated:
+        assert o.get("source") and o.get("sourceName") and o.get("basis") and o.get("confidence"), o["name"]
+        assert o["action"] == "add" or o.get("matchBy") in ("wikidata", "osmId"), o["name"]
+        assert (o["action"] == "add") == ("lat" in o), o["name"]
 
 
 # ------------------------------------------------------------------------------------------------ stadiums, conference, malls, names
