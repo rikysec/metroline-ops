@@ -194,9 +194,15 @@ def test_poi_adoption_keeps_the_served_stamps_and_spends_no_overpass(host, monke
     assert st["beta"]["generated"] == (now - timedelta(days=20)).strftime("%Y-%m-%d") + "T00:00:00Z"
     assert st["gamma"]["generated"] == iso(datetime.fromtimestamp(old, timezone.utc))
     assert st["alpha"]["count"] == 2 and st["alpha"]["visitorsPerDay"] == 20 and st["alpha"]["adopted"] is True
-    # The queue: only the never-baked city; the adopted ones wait for their own 90 days.
+    # The queue: the never-baked city first. An adopted file records no Overpass query version (the adoption asked
+    # Overpass nothing), so the adopted cities follow by rank, rebaked once with the current query within the same cap…
+    assert all("query" not in st[cid] for cid in ("alpha", "beta", "gamma"))
     p = load_module("poi_fleet", host.env, monkeypatch)
     state = json.loads((host.state / "poi_fleet.json").read_text())
+    assert [c["id"] for c in p.build_queue(host.cities, state, None, 90, 35)] == ["delta", "alpha", "beta", "gamma"]
+    # …and once they have an answer of the current query, they wait for their own 90 days.
+    for cid in ("alpha", "beta", "gamma"):
+        state["cities"][cid]["query"] = p.poi_bake.QUERY_VERSION
     queue = p.build_queue(host.cities, state, None, 90, 35)
     assert [c["id"] for c in queue] == ["delta"]
     assert [c["id"] for c in p.build_queue(host.cities, state, None, 15, 35)] == ["delta", "gamma", "beta"]

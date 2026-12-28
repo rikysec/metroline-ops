@@ -61,7 +61,7 @@ Caddy, the tunnel or launchd, or reads a secret.
 | `health` | 10 min | no | Caddy answers 200 with `max-age=86400` on a served file, 404 with `no-store` on a missing one, `no-store` on `_ops/status.json`, 200 as JSON with `nosniff` and its own `public, max-age=300, stale-if-error=86400` on `app_config.json`; file counts |
 | `pinned_terrain` | 1 day | no | terrain of the 8 hand-baked launch cities, published when missing or different |
 | `heritage_fleet` | 1 day | no | `--budget-minutes 20 --max-cities 12 --max-queries 20 --refresh-days 180`: the heritage layer of the 1000 cities for the Pro cost engine (below): the shipped seed published without network when a file is missing, then a slow Wikidata refresh (≤ 20 SPARQL requests a run) |
-| `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use |
+| `poi_fleet` | 12 h | yes | `--budget-minutes 50 --max-cities 35 --refresh-days 90`: about 70 Overpass queries a day, under the ~100/day fair use; the cities whose file comes from an older Overpass query (`poi_bake.QUERY_VERSION`) are rebaked first, biggest first, within the same cap and so at the same rate (the 1000 cities to query 2: about 15 days at 70 a day), and that rule ends by itself ([below](#the-overpass-query-version)) |
 | `grid_fleet` | 3 h (weekly once the initial bake is done) | yes | `--budget-minutes 45 --max-cities 60`; after a guard stop it may retry after 60 minutes |
 | `layer_sources` | 3 h | yes | `--fleet --budget-minutes 45 --budget-mb 2000 --net-cap-24h-mb 8000 --max-download-mb 1200 --max-active 12 --kept-cap-mb 8000`: open data for the next layers, fetched and clipped for the 8 launch cities, then the validation cities, then the top-1000 by rank, as far as the kept-cap and the disk admit (below); after a guard stop it may retry after 60 minutes |
 
@@ -380,11 +380,39 @@ Every file says `"rules": 2` and `"osmDate"` (the day of its Overpass answer). W
 * **Robustness**: an Overpass `remark` (a timeout inside a 200 answer) is asked once more, then that city publishes
   nothing, stays due and the run goes on; 429/503/504 and timeouts on every attempt (3 × 2 mirrors) stop the run; an
   incomplete Wikidata answer publishes nothing and stops the run. A city that failed in the last day goes after the
-  others.
+  others of its group.
 
 Caches (`~/mtld/state/poi_work`): the Overpass answer of each city (`poi_<id>.osm.json.gz`, kept 200 days, reused by
-a bake for 14) and the Wikidata rows per item (`poi_wd_rows.json.gz`, asked again after 30 days). The refresh clock
-is the date of the Overpass answer (`osmAt` in the state), so a rebuild without Overpass never postpones a refresh.
+a bake for 14 when it comes from the current query) and the Wikidata rows per item (`poi_wd_rows.json.gz`, asked
+again after 30 days). The refresh clock is the date of the Overpass answer (`osmAt` in the state), so a rebuild
+without Overpass never postpones a refresh.
+
+#### The Overpass query version
+
+The rules above can be applied again to any answer; what the Overpass query selects cannot. `poi_bake.QUERY_VERSION`
+(2: aerodromes and terminals over the catalogue radius, airports mapped as relations) is written into every cached
+answer (`"query"`), and each city's state entry records the version of the answer its file was built from (`query`):
+`QUERY_VERSION` after a live answer, the cache's own `query` after a reused one (missing = 1). No record counts as
+older: every file baked before the record existed, and every adopted one.
+
+* **Queue**: never-baked cities by rank, then the baked cities on an older query by rank (the biggest first), then
+  the stale ones by the clock; a city that failed in the last day goes after the others of its group, and a city
+  appears once. `--max-cities 35` caps the whole run, so the Overpass rate does not change (about 70 queries a day);
+  `--only` is unchanged.
+* **No old answer reused**: a cached answer of an older query is never taken instead of asking Overpass, whatever its
+  age (it lacks the relation airports); the 200-day keep still serves `--rescore`.
+* **Never raised without Overpass**: `--rescore` (it keeps the lower of the record and its cached answer's version,
+  and a city without a record stays without), the adoption of newer served stamps written by `fleet/poi_rescore.py`,
+  `--adopt-only` and `--catalogue-only` leave the record as it was.
+* **Ends by itself**: once every city has an answer of the current query, the queue is exactly the one of before
+  (never-baked by rank, then stale by clock). A later `QUERY_VERSION` starts the same catch-up again with no other
+  change.
+* **The catch-up to query 2**: every file served when the record was added had been baked with query 1, and no
+  state entry has a record, so all 1000 cities are behind: about 15 days at 70 cities a day, longer when a 50-minute
+  run ends before its 35th city. Each rebake also restarts its city's 90-day clock, so the next refresh comes back as
+  a wave of the same length.
+  `outdated_query` (with `query_version`) in `poi_fleet_summary.json`, in the private status
+  (`deploy-dati.sh --controllo`), counts the baked cities still behind, and `last_note` says it while it is above 0.
 
 **Rebuilding without Overpass.** `fleet/poi_fleet.py --rescore` rebakes every city that has a cached Overpass answer
 (or the `--only` ids) with the current rules: no Overpass, Wikidata only for missing items, no cache deleted, no
@@ -643,8 +671,10 @@ guard.
   catalogue entry is the served `cities.json` entry, verbatim, so the rebuilt `cities.json` is byte-identical (and an
   unchanged catalogue is not rewritten). A POI city keeps the stamp it was served with (`generated` from the served
   `poi_cities.json`, else the file's own date, else its modification time, never "today"): the 90-day refresh keeps
-  its schedule and no Overpass query is spent on an adopted city before it is due. Files that do not check out are
-  not adopted and get baked again.
+  its schedule and the adoption asks Overpass nothing. An adopted POI file records no Overpass query version, so the
+  fleet rebakes the adopted cities once with the current query, by rank, within its usual `--max-cities` cap (the
+  same Overpass rate as the refresh: about 15 days for 1000 cities; [the query version](#the-overpass-query-version)).
+  Files that do not check out are not adopted and get baked again.
 * **Bake version.** A city baked here with an older `BAKE_VERSION` is due again, as before. An adopted city keeps the
   version its files carry (none so far: `LEGACY_BAKE_VERSION`, 1) and is re-baked for an older version only with
   `--rebake-outdated`, so a move never starts a mass re-bake on its own; the summary counts `outdated_adopted`.
@@ -696,8 +726,10 @@ workflow file (schedule, no permissions, no secret, no third-party action).
 `tests/test_poi_bake.py`, `tests/test_poi_fleet.py` and `tests/test_poi_rescore.py` run offline (Overpass and
 Wikidata replaced by fakes, a real SPARQL answer as a fixture): number parsing, lifecycle, figures by date and their
 ceilings, closures, station parts, airports, universities, merging, overrides, malls, names, a remark or a partial
-Wikidata answer keeping the city due, the caches and `--rescore`, and the served-file rescore (dry run, backups,
-idempotence, missing items, only the named files).
+Wikidata answer keeping the city due, the caches and `--rescore`, the Overpass query version (the three queue groups,
+a failure within its group, the catch-up's end, the record after a live and a cached answer, an older cached answer
+asked again, never raised by a rescore, an adoption or a catalogue rewrite, the summary count), and the served-file
+rescore (dry run, backups, idempotence, missing items, only the named files).
 
 `tests/test_layer_sources.py` runs offline (an HTTP server on 127.0.0.1 for the downloads); its OSM and raster tests
 are skipped where numpy, rasterio or osmium are missing (the deployed environment has them all). The fleet tests use

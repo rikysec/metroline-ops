@@ -9,11 +9,17 @@ time budget; it is resumable, idempotent and polite to Overpass/Wikidata.
 
 Served poi_<city>.json.gz files the state does not know (a seeded folder) are adopted first, with the bake stamp they
 were served with: the 'generated' of the served poi_cities.json, else the file's own date, else its modification time
-(never "today"), so the 90-day refresh keeps its original schedule and no Overpass query is spent on an adopted city
-before it is due. --adopt-only does just that. poi_cities.json is never rewritten when it would list fewer cities or
+(never "today"), so the 90-day refresh keeps its original schedule; the adoption asks Overpass nothing. An adopted
+file records no Overpass query version, so it is rebaked once with the current query, by rank, within the usual cap
+(the order of work below). --adopt-only does just that. poi_cities.json is never rewritten when it would list fewer cities or
 fewer baked cities than the served one (unless --allow-catalogue-shrink): the run reports it and exits with 3.
 
-Order of work: never-baked cities by rank first, then the ones whose bake is older than --refresh-days (oldest first).
+Order of work: never-baked cities by rank first, then the cities whose file was built from an Overpass answer of an
+older query than poi_bake.QUERY_VERSION (the state's "query"; none recorded = older), by rank, then the ones whose
+bake is older than --refresh-days (oldest first). The middle group is a catch-up within the same --max-cities cap
+(the Overpass rate does not change) and ends by itself: once every city has an answer of the current query the order
+is the one of the first and last groups only. Only a bake from an answer of the current query records it; a rescore
+or an adoption never raises it, and a cached answer of an older query is never reused instead of asking Overpass.
 After each city the file is moved atomically into the served folder and poi_cities.json is regenerated, so the app
 sees every city as soon as it is done. A busy Overpass (429/503/504/timeouts on every attempt) or a refused Wikidata
 User-Agent ends the run early: the next run tries again. The run never schedules work past its deadline (the bake
@@ -22,8 +28,8 @@ twice for one city skips that city only. A city that failed in the last day goes
 only.
 
 Caches (STATE/poi_work): the raw Overpass answer of every city (poi_<id>.osm.json.gz, kept OSM_KEEP_DAYS = 200 days,
-longer than the refresh, reused by a bake for OSM_REUSE_DAYS = 14) and the Wikidata rows per item (poi_wd_rows.json.gz,
-re-asked after WD_MAX_AGE_DAYS = 30). --rescore rebuilds every city that has a cached Overpass answer (or the --only
+longer than the refresh, reused by a bake for OSM_REUSE_DAYS = 14 when it comes from the current query) and the
+Wikidata rows per item (poi_wd_rows.json.gz, re-asked after WD_MAX_AGE_DAYS = 30). --rescore rebuilds every city that has a cached Overpass answer (or the --only
 ids) with the current rules: no Overpass query at all, Wikidata only for items missing from the cache, no cache ever
 deleted; the refresh clock (osmAt, the date of the Overpass answer) does not move. A partial Wikidata answer (which
 stops the run) or an Overpass 'remark' (which skips the city) publishes nothing: the city stays due. Each run first adopts newer stamps of the served catalogue
@@ -59,6 +65,7 @@ WD_MAX_AGE_DAYS = 30         # Wikidata rows per item are re-asked after this ma
 WD_CACHE = "poi_wd_rows.json.gz"
 SLEEP_BETWEEN_CITIES_S = 60  # Overpass dispatcher penalty is capped at 60 s: a fixed floor between queries keeps the slot clean
 CITY_RESERVE_S = 12 * 60     # a city is not started with less than this left: one worst-case Overpass round
+ASK_OVERPASS = float("-inf")  # an osm_max_age_days no cached answer meets: poi_bake.bake asks Overpass
 
 
 def now_iso():
@@ -97,6 +104,45 @@ def days_since(iso):
         return (datetime.now(timezone.utc) - datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)).days
     except Exception:
         return 10**6
+
+
+def query_outdated(st):
+    """True when the city's file was built from an Overpass answer of an older query than poi_bake.QUERY_VERSION.
+    No record counts as older: every file baked before the state recorded the query (and every adopted one)."""
+    q = st.get("query")
+    return isinstance(q, bool) or not isinstance(q, int) or q < poi_bake.QUERY_VERSION
+
+
+def outdated_query_count(cities, state):
+    """Baked cities of the list whose file comes from an older query (the catch-up still to do; never-baked cities
+    are total - baked)."""
+    cs = state.get("cities", {})
+    return sum(1 for c in cities if cs.get(c["id"], {}).get("generated") and query_outdated(cs[c["id"]]))
+
+
+def osm_reuse(cached, rescore, forced):
+    """Whether the bake rebuilds from the cached Overpass answer (poi_bake.load_osm_cache: elements, fetched, query)
+    instead of asking Overpass. A rescore always does (it never asks), a forced rebake (--only) never; otherwise an
+    answer at most OSM_REUSE_DAYS old, and only from the current query: an older query lacks what the new one selects
+    (relation airports, the radius box), so its answer is asked again whatever its age. The 200-day keep is for
+    --rescore."""
+    if rescore:
+        return bool(cached)
+    if forced or not cached:
+        return False
+    return poi_bake.age_days(cached[1]) <= OSM_REUSE_DAYS and cached[2] >= poi_bake.QUERY_VERSION
+
+
+def recorded_query(old, used, rescore):
+    """The query version the state records once a city's file was rebuilt from an answer of version `used`
+    (poi_bake.QUERY_VERSION for a live answer, the cache's own "query" for a cached one, a missing one being 1).
+    None = no record (outdated). A rescore asked Overpass nothing: it never raises the record, so a city without one
+    stays without and one with a record keeps min(record, used)."""
+    if not rescore:
+        return used
+    if isinstance(old, bool) or not isinstance(old, int):
+        return None
+    return min(old, used)
 
 
 class CatalogueShrink(Exception):
@@ -157,6 +203,7 @@ def write_summary(state, cities, note):
         "updated": now_iso(), "total": len(cities), "baked": len(baked), "failed": len(failed),
         "oldest_bake": oldest, "last_run": state.get("last_run"), "last_note": note,
         "last_cities": state.get("last_cities", []), "recent_failures": dict(list(failed.items())[-10:]),
+        "query_version": poi_bake.QUERY_VERSION, "outdated_query": outdated_query_count(cities, state),
     }
     write_json_atomic(SUMMARY_FILE, summary)
     return summary
@@ -181,7 +228,8 @@ def cached_city_ids(cities):
 
 def reconcile_served(cities, state):
     """A served catalogue entry newer than the state (fleet/poi_rescore.py rewrote the file) is adopted: its stamp,
-    count and visitors; the refresh clock osmAt keeps the date of the Overpass answer. Returns the adopted ids."""
+    count and visitors; the refresh clock osmAt keeps the date of the Overpass answer and the recorded query version
+    stays as it was (a served-file rescore asks Overpass nothing). Returns the adopted ids."""
     served = served_catalogue()
     out = []
     for c in cities:
@@ -216,7 +264,8 @@ def bake_city(c):
 
 def adopt_served_files(cities, state):
     """Files already in the served folder but unknown to the state (a seeded folder, or the first 8 cities copied by
-    hand) count as baked, with the stamp they were served with (see the docstring). Returns the adopted ids."""
+    hand) count as baked, with the stamp they were served with (see the docstring), and with no query version (an
+    outdated one: the next bake asks Overpass with the current query). Returns the adopted ids."""
     served = served_catalogue()
     adopted = []
     for c in cities:
@@ -249,7 +298,10 @@ def adopt_served_files(cities, state):
 
 
 def build_queue(cities, state, only, refresh_days, max_cities):
-    """--only = exactly those ids (unknown ids are an error); else never-baked by rank, then stale (oldest first)."""
+    """--only = exactly those ids (unknown ids are an error); else never-baked by rank, then the baked cities whose
+    answer came from an older Overpass query (query_outdated) by rank, then the other stale ones (oldest first). The
+    groups are disjoint (a city appears once) and the middle one empties itself: with every city on the current query
+    the queue is never-baked + stale, as before the query version was recorded."""
     if only:
         want = [x.strip() for x in only.split(",") if x.strip()]
         known = {c["id"]: c for c in cities}
@@ -260,19 +312,23 @@ def build_queue(cities, state, only, refresh_days, max_cities):
     cs = state["cities"]
 
     def failed_today(c):
-        # a city that failed in the last day goes after the others (never-baked and stale alike): a city whose
-        # query always times out must not head every run
+        # a city that failed in the last day goes after the others of its group (never-baked, outdated query and
+        # stale alike): a city whose query always times out must not head every run
         st = cs.get(c["id"], {})
         return 1 if st.get("error") and days_since(st.get("last_attempt", "")) < 1 else 0
-    never = [c for c in cities if not cs.get(c["id"], {}).get("generated")]
-    never.sort(key=lambda c: (failed_today(c), c.get("rank", 10**6)))
+
+    def by_rank(c):
+        return (failed_today(c), c.get("rank", 10**6))
+    never = sorted((c for c in cities if not cs.get(c["id"], {}).get("generated")), key=by_rank)
+    baked = [c for c in cities if cs.get(c["id"], {}).get("generated")]
+    outdated = sorted((c for c in baked if query_outdated(cs[c["id"]])), key=by_rank)
 
     def clock(c):     # the date of the Overpass answer, else the bake stamp
         st = cs.get(c["id"], {})
         return st.get("osmAt") or st["generated"]
-    stale = sorted((c for c in cities if cs.get(c["id"], {}).get("generated") and days_since(clock(c)) >= refresh_days),
+    stale = sorted((c for c in baked if not query_outdated(cs[c["id"]]) and days_since(clock(c)) >= refresh_days),
                    key=lambda c: (failed_today(c), clock(c)))
-    return (never + stale)[:max_cities]
+    return (never + outdated + stale)[:max_cities]
 
 
 def main():
@@ -364,15 +420,21 @@ def main():
             note = f"budget exhausted after {len(done)} cities"; break
         st = state["cities"].setdefault(c["id"], {})
         st["last_attempt"] = now_iso()
-        # a forced rebake (--only) asks Overpass again; the old answer is replaced, never deleted first
-        reuse = None if a.rescore else (0 if a.only else OSM_REUSE_DAYS)
+        # the fleet decides whether the cached answer is used (osm_reuse) and the bake follows: None = take the cache
+        # whatever its age, ASK_OVERPASS = ask again. A forced rebake (--only) and an answer of an older query ask
+        # Overpass again; the old answer is replaced, never deleted first
         cached = poi_bake.load_osm_cache(WORK, c["id"])
-        touched_network = not a.rescore and not (cached and poi_bake.age_days(cached[1]) <= reuse)
+        reuse = osm_reuse(cached, a.rescore, bool(a.only))
+        used_query = cached[2] if reuse else poi_bake.QUERY_VERSION   # a live answer is saved with QUERY_VERSION
+        touched_network = not a.rescore and not reuse
         print(f"== {c['id']} (rank {c.get('rank')}, {c.get('name')}, {c.get('country')})", flush=True)
+        if cached and not a.rescore and not reuse and cached[2] < poi_bake.QUERY_VERSION:
+            print(f"  cached answer of query v{cached[2]} < v{poi_bake.QUERY_VERSION}: asking Overpass again", flush=True)
         try:
             r = poi_bake.bake(bake_city(c), WORK, overrides, wd_cache=wd_cache,
                               wd_max_age_days=None if a.rescore else WD_MAX_AGE_DAYS, network_sites=network,
-                              city_bboxes=bboxes, osm_max_age_days=reuse, overpass_allowed=not a.rescore)
+                              city_bboxes=bboxes, osm_max_age_days=None if a.rescore or reuse else ASK_OVERPASS,
+                              overpass_allowed=not a.rescore)
         except poi_bake.NoOsmCache as e:
             print(f"  skipped: {e}", flush=True)
             continue
@@ -411,6 +473,11 @@ def main():
         st.update(generated=now_iso(), count=r["count"], visitorsPerDay=r["visitorsPerDay"], osmElements=r["osmElements"],
                   dropped=r["dropped"], bytes=os.path.getsize(dst), osmAt=r.get("osmFetched") or now_iso(),
                   rules=poi_bake.RULES_VERSION, flags=len(r.get("flags") or []))
+        q = recorded_query(st.get("query"), used_query, a.rescore)
+        if q is None:
+            st.pop("query", None)
+        else:
+            st["query"] = q
         if r.get("unmatchedOverrides"):
             unmatched[c["id"]] = r["unmatchedOverrides"]
         flags += len(r.get("flags") or [])
@@ -426,6 +493,9 @@ def main():
         note = (f"{len(done)} rescored" if a.rescore else f"{len(done)} baked") if queue else "nothing due"
     if flags:
         note += f"; {flags} Wikidata figures flagged"
+    behind = outdated_query_count(cities, state)
+    if behind:
+        note += f"; {behind} cities still on an Overpass query older than v{poi_bake.QUERY_VERSION}"
     if unmatched:
         note += "; overrides matching nothing: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in unmatched.items())
         print("  overrides matching nothing: " + json.dumps(unmatched, ensure_ascii=False), flush=True)
