@@ -10,14 +10,23 @@ Sources: OpenStreetMap via Overpass (geometry + tags) and Wikidata via SPARQL (p
 passengers/year P3872, visitors/year P1174, capacity P1083, platforms P1103, students P2196, beds P6801), plus
 a small hand-kept override file (poi_overrides.json) for the hubs Wikidata leaves blank (Torino Porta Susa…).
 
-CURATION (the point of baking instead of reading OSM live — see POI_REVIEW_2026-10-05.md):
-  • one POI per institution: elements sharing a Wikidata id, or the same normalised institution name within
-    400 m, are merged (58 "amenity=university" nodes in Torino → the universities, not their offices);
-  • rail stations: visitors from Wikidata or the override; otherwise a small default (3 000/day) — never
-    "platforms × 5 000", which ranked a suburban stop above Porta Susa;
-  • airports only with an IATA code (an airfield is not an airport);
-  • stadiums only with capacity ≥ 10 000; malls only with a known visitor count or a footprint ≥ 10 000 m²;
-  • hospitals with beds (OSM/Wikidata) or a footprint ≥ 5 000 m²; conference centres with a capacity;
+CURATION (the point of baking instead of reading OSM live — see POI_REVIEW_2026-10-05.md; rules 2 after the POI audit
+of 28 December 2026, `rules` in every file):
+  • one POI per place: elements sharing a Wikidata item within 3 km, the same institution name nearby, or the same
+    name within 400 m are merged; a group sits at its LARGEST member, never at the mean of its members;
+  • Wikidata figures are read per statement: the latest year by P585 (never MAX), monthly series summed, deprecated
+    and ended statements out, plausibility ceilings flagged in the log, items closed by P576/P3999/P582 lend nothing;
+  • rail stations: Wikidata, the sum of the complex's parts, or the override; otherwise 3 000/day; freight yards and
+    signal posts are dropped;
+  • airports: relations included, over the catalogue radius, at their largest terminal; military, heliports,
+    seaplane bases, general aviation and closed fields dropped; without a count 8 000/day (international) or 2 000;
+  • universities: students × 0.7 (shared across the sites of an item, 40 000 at most per POI), never for open or
+    distance universities; farms, observatories and research institutes are not campuses; academies capped at 4 000;
+  • stadiums ≥ 10 000 seats at 0.09 × capacity; conference centres only with a capacity or a visitor count; malls
+    with a footprint ≥ 10 000 m² (deduplicated, airport terminals out); hospitals with beds or a footprint ≥ 5 000 m²;
+  • places under construction, planned or closed (OSM lifecycle tags, names in several languages) are dropped;
+  • overrides (poi_overrides.json) apply only inside their own city, by item or name, and can add a POI at a point;
+  • `names`: {app language: name} from OSM name:<lang> and Wikidata labels, only where it differs from `name`;
   • everything left over (a department, a clinic, a small arena) is dropped: it is already in the jobs layer.
 
 Usage:  python3 poi_bake.py --out out_poi [--cities torino,milano]
@@ -55,7 +64,11 @@ DEFAULT_VISITORS = {"rail_station": 3000, "hospital": 2000, "conference": 1500, 
 MIN_VISITORS = 500
 AREA_CAP = {"university": 12_000, "hospital": 10_000, "mall": 40_000}
 TIER_L, TIER_M = 50_000, 12_000
-STADIUM_FACTOR = 0.3
+RULES_VERSION = 2               # written in every file ("rules"); the rescore of served files skips a file already at it
+# A stadium's average day: about 41 events a year at 80 % of its capacity, spread over 365 days (41 × 0.8 / 365 ≈ 0.09).
+# Big European stadiums host 25–45 events a year; the old 0.3 meant 110 sell-outs a year.
+STADIUM_FACTOR = 0.09
+CONFERENCE_FACTOR = 0.3
 STUDENT_FACTOR = 0.7
 BED_FACTOR = 6
 # Plausibility ceilings on Wikidata figures (visitors a day, or the raw size). A figure above its ceiling is a unit or
@@ -886,9 +899,11 @@ def score_place(ty, name, g, f, qid, ctx):
             if not cap or cap < 10_000:
                 return None, "stadium under 10 000 seats"
             return cap * STADIUM_FACTOR, f"capacity {cap:.0f}"
+        # a conference centre is kept only with a measured size: without one it was a meeting room, a hall letter
+        # or a company's office (99 % of them sat at a 1 500 default)
         if cap:
-            return cap * 0.3, f"capacity {cap:.0f}"
-        return float(DEFAULT_VISITORS[ty]), "default"
+            return cap * CONFERENCE_FACTOR, f"capacity {cap:.0f}"
+        return None, "conference centre without a capacity"
     if ty == "university":
         kind = university_kind(name, f, qid)
         st = None if kind == "open" else wd_size(f, "students", STUDENT_CEILING, name, qid, ctx, clamp=True)
@@ -916,10 +931,79 @@ def score_place(ty, name, g, f, qid, ctx):
             return g["area"] * 0.12, f"area {g['area']:.0f} m2"
         return None, "small hospital"
     if ty == "mall":
+        if name_matches(MALL_NOT, name):
+            return None, "airport terminal, concourse or market"
         if g.get("area", 0) >= 10_000:
             return g["area"] * 0.6, f"area {g['area']:.0f} m2"
         return None, "small mall"
     return None, "unknown type"
+
+
+# Airport terminals, station concourses and wholesale markets tagged shop=mall are not malls (Changi's terminals were
+# three of Singapore's biggest "malls"); Jewel Changi Airport or Westfield Airport West are.
+MALL_NOT = re.compile(
+    r"(?:airport|aeroporto|aeroport|aeropuerto|flughafen|havalimani)\s*terminal|\bterminal\s*\d\b|\bconcourse\b"
+    r"|\bdepartures?\b|\barrivals?\b|\bduty free\b|wholesale market|fruit (?:and|&) vegetable|تره بار|میوه و تره")
+MALL_GENERIC = re.compile(
+    r"\b(?:the|shopping|centre|center|mall|plaza|centro|comercial|commerciale|commercial|einkaufszentrum|galleria"
+    r"|galerie|outlet|city|ttc|avm|torgovyi|tsentr)\b|购物中心|购物广场|广场|商场|ショッピングセンター|モール|쇼핑몰|торговый|центр")
+
+
+def dedupe_malls(pois):
+    """The same mall mapped twice (a node and its building, a mall and its extension): same name once the generic
+    words are gone, one containing the other, within 250 m; or any two malls within 30 m. The bigger one stays."""
+    def key(n):
+        k = MALL_GENERIC.sub(" ", fold(n))
+        return re.sub(r"[\W_]+", "", k)
+    kept = []
+    for p in sorted(pois, key=lambda p: -p["visitorsPerDay"]):
+        if p["type"] == "mall":
+            a = key(p["name"])
+            dup = False
+            for q in kept:
+                if q["type"] != "mall":
+                    continue
+                d = meters((q["lat"], q["lon"]), (p["lat"], p["lon"]))
+                b = key(q["name"])
+                if d < 30 or (d < 250 and a and b and (a == b or (min(len(a), len(b)) >= 4 and (a in b or b in a)))):
+                    dup = True
+                    break
+            if dup:
+                continue
+        kept.append(p)
+    return kept
+
+
+# ---------------------------------------------------------------------------------------------- names (A13)
+# names: {app language: name} from OSM name:<lang>, else the Wikidata label, stored only where it differs from `name`
+# (the local name, which stays the key). zh-Hans/zh-Hant read the plain "zh" only where that script is the local one.
+_OSM_NAME_KEYS = {"nb": ("name:nb", "name:no"), "pt": ("name:pt", "name:pt-BR"),
+                  "zh-Hans": ("name:zh-Hans", "name:zh-CN", "name:zh-SG"), "zh-Hant": ("name:zh-Hant", "name:zh-TW", "name:zh-HK")}
+_WD_LABEL_KEYS = {"nb": ("nb", "no"), "pt": ("pt", "pt-br"), "zh-Hans": ("zh-hans", "zh-cn", "zh-sg"),
+                  "zh-Hant": ("zh-hant", "zh-tw", "zh-hk")}
+_ZH_PLAIN = {"zh-Hans": {"CN", "SG", "MY"}, "zh-Hant": {"TW", "HK", "MO"}}
+
+
+def clean_name(n):
+    """'A;B' → 'A' (two values in one tag), whitespace collapsed."""
+    n = (n or "").split(";")[0]
+    return re.sub(r"\s+", " ", n).strip()
+
+
+def localized_names(name, tags=None, labels=None, country=None):
+    tags, labels = tags or {}, labels or {}
+    out = {}
+    for lang in APP_LANGS:
+        okeys = list(_OSM_NAME_KEYS.get(lang, (f"name:{lang}",)))
+        wkeys = list(_WD_LABEL_KEYS.get(lang, (lang,)))
+        if lang in _ZH_PLAIN and (country or "").upper() in _ZH_PLAIN[lang]:
+            okeys.append("name:zh")
+            wkeys.append("zh")
+        v = next((clean_name(tags[k]) for k in okeys if tags.get(k)), None) \
+            or next((clean_name(labels[k]) for k in wkeys if labels.get(k)), None)
+        if v and v != name:
+            out[lang] = v
+    return out
 
 
 def finish_visitors(ty, visitors, src):
@@ -1195,9 +1279,10 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         if e["type"] == "relation" and b and ty in ("university", "hospital"):
             diag = meters((b["minlat"], b["minlon"]), (b["maxlat"], b["maxlon"]))
             multisite = diag > 1500
-        raws.append(dict(id=f"{e['type']}/{e['id']}", type=ty, name=t.get("name", ty), lat=lat, lon=lon,
+        raws.append(dict(id=f"{e['type']}/{e['id']}", type=ty, name=clean_name(t.get("name")) or ty, lat=lat, lon=lon,
                          wd=t.get("wikidata"), iata=t.get("iata"), area=area, multisite=multisite, bounds=b,
                          tags=(t if ty == "airport" else None),
+                         names={k: v for k, v in t.items() if k.startswith("name:")},
                          capacity=num(t, "capacity", "seats"), beds=num(t, "beds", "hospital:beds")))
 
     if lifecycle:
@@ -1258,9 +1343,17 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         if w.get("closed"):
             _flag(ctx, name, g["wd"], "closed", w["closed"], "Wikidata figures not used")
         tier = tier_of(visitors)
-        pois.append(dict(id=g["id"], type=ty, name=(ov.get("name") if ov else None) or name, lat=round(g["lat"], 6), lon=round(g["lon"], 6),
-                         visitorsPerDay=visitors, profile=PROFILE[ty], tier=tier, wikidata=g["wd"], source=src,
-                         merged=len(g["members"]), _ov=(ov["_i"] if ov else None), _key=g["key"]))
+        shown = (ov.get("name") if ov else None) or name
+        name_tags = {}
+        for m in g["members"]:
+            name_tags.update({k: v for k, v in (m.get("names") or {}).items() if k not in name_tags})
+        poi = dict(id=g["id"], type=ty, name=shown, lat=round(g["lat"], 6), lon=round(g["lon"], 6),
+                   visitorsPerDay=visitors, profile=PROFILE[ty], tier=tier, wikidata=g["wd"], source=src,
+                   merged=len(g["members"]), _ov=(ov["_i"] if ov else None), _key=g["key"])
+        names = localized_names(shown, name_tags, w.get("labels"), city.get("country"))
+        if names:
+            poi["names"] = names
+        pois.append(poi)
     # Two groups that resolved to the SAME override are the same place mapped twice (node + area far apart,
     # "Paddington" + "London Paddington"): keep the first, drop the rest.
     seen_ov, deduped = set(), []
@@ -1282,11 +1375,11 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
             unmatched.append(o["name"])
     if unmatched:
         print(f"  OVERRIDES THAT MATCH NOTHING ({len(unmatched)}): " + ", ".join(unmatched))
-    pois = dedupe_stations(absorb_faculties(deduped))
+    pois = dedupe_malls(dedupe_stations(absorb_faculties(deduped)))
     for p in pois:
         p.pop("_key", None)
     pois.sort(key=lambda p: -p["visitorsPerDay"])
-    out = dict(cityId=cid, generated=str(date.today()), schemaVersion=1,
+    out = dict(cityId=cid, generated=str(date.today()), schemaVersion=1, rules=RULES_VERSION,
                source="OpenStreetMap (Overpass) + Wikidata; curated by tools/ghsl-bake/poi_bake.py", pois=pois)
     path = os.path.join(out_dir, f"poi_{cid}.json.gz")
     with gzip.open(path, "wt", encoding="utf-8") as f:

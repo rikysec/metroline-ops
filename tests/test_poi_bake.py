@@ -557,3 +557,52 @@ def test_the_shipped_overrides_are_well_formed_and_the_dead_ones_match_again():
     assert B.match_override(ovs, "mall", ["Atlantic Terminal"], None, 40.6843, -73.9772, "newyork", None) is None
     pala = next(o for o in ovs if o["name"] == "Pala Alpitour")
     assert pala["_type"] == "stadium" and pala["_pt"]
+
+
+# ------------------------------------------------------------------------------------------------ stadiums, conference, malls, names
+def test_a_stadium_counts_about_41_events_a_year(tmp_path):
+    els = [way(1, "Allianz Arena", 45.0, 7.0, 45.002, 7.003, leisure="stadium", capacity="75 024")]
+    r, doc = bake_fixture(tmp_path, els)
+    assert doc["pois"][0]["visitorsPerDay"] == round(75024 * 0.09) and doc["pois"][0]["source"] == "capacity 75024"
+    assert 0.08 <= B.STADIUM_FACTOR <= 0.10
+
+
+def test_conference_centres_need_a_measured_size(tmp_path):
+    els = [node(1, "貸会議室 A", amenity="conference_centre"),
+           node(2, "Messe", lat=45.01, amenity="conference_centre", capacity="12000"),
+           node(3, "Expo", lat=45.02, amenity="conference_centre", wikidata="Q3")]
+    r, doc = bake_fixture(tmp_path, els, {"Q3": wd_entry(stmt("P1174", 1_825_000, "2023-01-01"))})
+    by = {p["name"]: p for p in doc["pois"]}
+    assert set(by) == {"Messe", "Expo"} and by["Messe"]["visitorsPerDay"] == 3600 and by["Expo"]["visitorsPerDay"] == 5000
+
+
+def test_malls_mapped_twice_and_airport_terminals(tmp_path):
+    els = [way(1, "The Dubai Mall", 45.0, 7.0, 45.004, 7.005, shop="mall"),
+           way(2, "Dubai Mall", 45.001, 7.001, 45.003, 7.003, shop="mall"),                   # inside it
+           way(3, "Souk Al Bahar", 45.003, 7.006, 45.005, 7.009, shop="mall"),                # a neighbour
+           way(4, "Changi Airport Terminal 2", 45.05, 7.05, 45.055, 7.055, shop="mall"),
+           way(5, "Jewel Changi Airport", 45.06, 7.06, 45.063, 7.063, shop="mall"),
+           way(6, "Westfield Airport West Shopping Centre", 45.08, 7.08, 45.083, 7.083, shop="mall")]
+    r, doc = bake_fixture(tmp_path, els)
+    names = sorted(p["name"] for p in doc["pois"])
+    assert names == ["Jewel Changi Airport", "Souk Al Bahar", "The Dubai Mall", "Westfield Airport West Shopping Centre"]
+
+
+def test_localized_names_come_from_osm_then_wikidata_and_only_when_they_differ():
+    tags = {"name:en": "Shinjuku Station", "name:ja": "新宿", "name:zh": "新宿站", "name:ko": "신주쿠역"}
+    labels = {"it": "stazione di Shinjuku", "en": "Shinjuku (label)", "zh-hant": "新宿車站", "fr": "gare de Shinjuku"}
+    n = B.localized_names("新宿", tags, labels, "JP")
+    assert n["en"] == "Shinjuku Station" and n["it"] == "stazione di Shinjuku" and n["ko"] == "신주쿠역"
+    assert "ja" not in n                                          # the same as the name: not stored
+    assert n["zh-Hant"] == "新宿車站" and "zh-Hans" not in n           # plain zh is not read outside CN/SG/MY
+    assert B.localized_names("北京站", {"name:zh": "北京站", "name:en": "Beijing"}, {}, "CN") == {"en": "Beijing"}
+    assert B.localized_names("上海", {"name:zh": "上海虹桥"}, {}, "CN")["zh-Hans"] == "上海虹桥"
+    assert set(B.APP_LANGS) >= {"en", "it", "ja", "zh-Hans", "zh-Hant"} and len(B.APP_LANGS) == 26
+
+
+def test_the_bake_writes_names_and_cleans_two_values_in_one_tag(tmp_path):
+    els = [node(1, "東京;Tokyo", railway="station", wikidata="Q1", **{"name:en": "Tokyo Station"})]
+    r, doc = bake_fixture(tmp_path, els, {"Q1": wd_entry(labels={"de": "Bahnhof Tokio", "ja": "東京"})})
+    [p] = doc["pois"]
+    assert p["name"] == "東京" and p["names"] == {"en": "Tokyo Station", "de": "Bahnhof Tokio"}
+    assert doc["schemaVersion"] == 1
