@@ -15,7 +15,8 @@ of 28 December 2026, `rules` in every file):
   • one POI per place: elements sharing a Wikidata item within 3 km, the same institution name nearby, or the same
     name within 400 m are merged; a group sits at its LARGEST member, never at the mean of its members;
   • Wikidata figures are read per statement: the latest year by P585 (never MAX), monthly series summed, deprecated
-    and ended statements out, plausibility ceilings flagged in the log, items closed by P576/P3999/P582 lend nothing;
+    and ended statements out, plausibility ceilings flagged in the log, items closed by P576/P3999/P5817 lend nothing
+    (an airport also by P582);
   • rail stations: Wikidata, the sum of the complex's parts, or the override; otherwise 3 000/day; freight yards and
     signal posts are dropped;
   • airports: relations included, over the catalogue radius, at their largest terminal; military, heliports,
@@ -518,17 +519,35 @@ def pick_figure(rows, prop, today=None):
     return (r["v"], None, "undated")
 
 
-def closed_reason(entry, today=None):
-    """Why the Wikidata item says the place is gone (P576 dissolved, P3999 closed, P582 ended, P5817 state), or None."""
+CLOSED_CLASS = {"Q96086516", "Q4663385", "Q11486291"}   # P31: former educational institution, former railway station,
+#                                                         permanently closed school
+
+
+def closed_reason(entry, today=None, ended=False):
+    """Why the Wikidata item says the place is gone (P576 dissolved, P3999 closed, P5817 state of use, P31 a former
+    institution or station), or None. A closure date older than a positive figure is history; so is any closure date
+    when the state of use says in use (Charles de Gaulle–Étoile, closed in 1939). ended=True is the airport reading:
+    an item end time (P582) counts too (Durban's old field) and "in use" does not reopen a field closed to passengers
+    (Atatürk, now cargo); on a university or a hospital P582 is too often a misplaced qualifier (Üsküdar)."""
     today = today or date.today()
     m = (entry or {}).get("m", {})
-    for k in ("P3999", "P576", "P582"):
-        for d in m.get(k, []):
-            if _is_past(d, today):
-                return f"{k} {d}"
-    for v in m.get("P5817", []):
+    uses = m.get("P5817", [])
+    for v in uses:
         if v in CLOSED_USE:
             return f"P5817 {v}"
+    if uses and not ended:
+        return None       # a state of use that is not "closed" (in use, proposed…) outweighs old closure dates
+    # a closure date older than a positive figure of the item is history (a line closed in 1939, a station rebuilt)
+    dated = [_ymd(r.get("t")) or _ymd(r.get("s")) for r in (entry or {}).get("st", [])
+             if not r.get("part") and (r.get("v") or 0) > 0 and r.get("r") != "deprecated"]
+    latest = max((d for d in dated if d), default=None)
+    for k in ("P3999", "P576") + (("P582",) if ended else ()):
+        for d in m.get(k, []):
+            if _is_past(d, today) and not (latest and _ymd(d) and latest > _ymd(d)):
+                return f"{k} {d}"
+    for v in m.get("P31", []):
+        if v in CLOSED_CLASS:
+            return f"P31 {v}"
     return None
 
 
@@ -555,6 +574,7 @@ def wd_facts(entry, today=None):
     m = entry.get("m", {})
     f["p31"] = set(m.get("P31", []))
     f["closed"] = closed_reason(entry, today)
+    f["ended"] = closed_reason(entry, today, ended=True)      # airports only
     f["iata"] = (m.get("P238") or [None])[0]
     f["labels"] = dict(entry.get("l", {}))
     return f
@@ -663,9 +683,11 @@ LIFECYCLE_NAME = re.compile(
     r"^(?:former|abandoned|disused|demolished|defunct|closed|ehemalige[rsn]?|ancien(?:ne)?|antigu[oa]|бывш\w*|строящ\w*)\s"
     r"|[(（\[]\s*(?:closed|former(?: station)?|abandoned|disused|demolished|defunct|planned|proposed|under construction"
     r"|en construccion|en construction|in costruzione|em construcao|im bau|geschlossen|stillgelegt|cerrad[oa]"
-    r"|fermee?|chius[oa]|закрыт[аоы]?|строится|в стадии строительства"
+    r"|fermee?|chius[oa]|закрыт[аоы]?|строится|в стадии строительства|u izgradnji|у изградњи|w budowie|in aanbouw"
+    r"|ve vystavbe|insaat halinde|yap[iı]m asamasinda|в строительстве|у будівництві"
     r"|已?废弃|在建|拟建|规划\w*|筹建|停用|建设中|建設中|計画中|予定地?|공사중|폐역|폐쇄|مغلق|قيد الإنشاء)\s*[)）\]]"
     r"|\bunder construction\b|\ben construccion\b|\bin costruzione\b|\bem construcao\b|\bstillgelegt\b"
+    r"|\bu izgradnji\b|\bw budowie\b|\bin aanbouw\b"
     r"|旧址$|跡地|قيد الإنشاء|قيد الانشاء")
 
 
@@ -791,8 +813,8 @@ def airport_verdict(name, tags, f, today=None):
     airport's members merged (None in a rescore), f = wd_facts of its item (or {})."""
     today = today or date.today()
     tags, f = tags or {}, f or {}
-    if f.get("closed"):
-        return "drop", f"closed ({f['closed']})"
+    if f.get("ended"):
+        return "drop", f"closed ({f['ended']})"
     a = f.get("annual")
     recent_pax = bool(a and a[0] > 0 and a[1] and a[1] >= today.year - 6)
     p31 = f.get("p31") or set()
@@ -820,7 +842,8 @@ def airport_verdict(name, tags, f, today=None):
 # ---------------------------------------------------------------------------------------------- universities (A4)
 STUDENT_VISITOR_CAP = 40_000     # visitors a day from students at one POI (≈ 57 000 students at 0.7)
 SMALL_CAMPUS_CAP = 4_000         # an open university's exam centre, an academy without a student count
-OPEN_UNIVERSITY_P31 = {"Q3351682", "Q6755402", "Q1273097"}       # open university, distance-education university
+OPEN_UNIVERSITY_P31 = {"Q6755402", "Q1273097"}       # open university, virtual university (Q3351682 is "central
+#                                                      university", India's federal ones: Jamia Millia, JNU, not open)
 OPEN_UNIVERSITY_QIDS = {"Q2028659", "Q3694529", "Q483758", "Q6974654", "Q7894421", "Q10296832", "Q421739", "Q3679860",
                         "Q50379244"}   # IGNOU, AIOU, Anadolu, NOUN, Terbuka, Payame Noor, UNED, Arab Open University
 OPEN_UNIVERSITY_NAME = re.compile(
@@ -950,8 +973,10 @@ MALL_GENERIC = re.compile(
 
 
 def dedupe_malls(pois):
-    """The same mall mapped twice (a node and its building, a mall and its extension): same name once the generic
-    words are gone, one containing the other, within 250 m; or any two malls within 30 m. The bigger one stays."""
+    """The same mall mapped twice (a node and its building, 'Dubai Mall' and 'The Dubai Mall'): the same name once the
+    generic words are gone, within 250 m; or any two malls within 30 m. The bigger one stays. A name that only
+    contains the other is NOT the same mall (Beverly Center and Beverly Connection, a mall and its numbered
+    extension, the buildings of one complex: each has its own footprint and its own cap)."""
     def key(n):
         k = MALL_GENERIC.sub(" ", fold(n))
         return re.sub(r"[\W_]+", "", k)
@@ -965,7 +990,7 @@ def dedupe_malls(pois):
                     continue
                 d = meters((q["lat"], q["lon"]), (p["lat"], p["lon"]))
                 b = key(q["name"])
-                if d < 30 or (d < 250 and a and b and (a == b or (min(len(a), len(b)) >= 4 and (a in b or b in a)))):
+                if d < 30 or (d < 250 and a and a == b):
                     dup = True
                     break
             if dup:

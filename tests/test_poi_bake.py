@@ -108,6 +108,8 @@ def test_a_stadium_written_with_a_thousands_comma_is_kept(tmp_path):
     ({}, "司赵站（已废弃）"), ({}, "汕头市中心医院(在建)"), ({}, "汕头大学东校区3期项目(规划)"), ({}, "孙村社区卫生服务中心旧址"),
     ({}, "Antigua Estación de Tranvías"), ({}, "Бывший Томский военно-медицинский институт"),
     ({}, "former Durban International Airport"), ({}, "天津市第三中心医院（东丽院区）（建设中）"),
+    ({}, "Bolnica (u izgradnji)"), ({}, "Stadion Miejski (w budowie)"), ({}, "Station Lelylaan (in aanbouw)"),
+    ({}, "Şehir Hastanesi (inşaat halinde)"), ({}, "Nemocnice (ve výstavbě)"),
 ])
 def test_closed_planned_and_building_sites_are_recognised(tags, name):
     assert B.lifecycle_reason(tags, name, today=date(2026, 12, 28))
@@ -208,6 +210,24 @@ def test_closure_signals():
     assert B.closed_reason({"m": {"P582": ["2030-01-01"]}}, TODAY) is None                  # not yet
     assert B.closed_reason({"m": {"P5817": ["Q11639308"]}}, TODAY)                          # decommissioned
     assert B.closed_reason({"m": {"P5817": ["Q811683"]}}, TODAY) is None                    # "proposed" goes stale
+    assert B.closed_reason({"m": {"P31": ["Q3918", "Q96086516"]}}, TODAY) == "P31 Q96086516"  # former institution
+    # an item end time closes an airport only: on a university it is too often a misplaced qualifier
+    assert B.closed_reason({"m": {"P582": ["2022-07-19"]}}, TODAY) is None
+    assert B.closed_reason({"m": {"P582": ["2022-07-19"]}}, TODAY, ended=True) == "P582 2022-07-19"
+    uni = B.wd_facts(wd_entry(stmt("P2196", 21117), closed={"P582": ["2022-07-19"]}), TODAY)
+    assert uni["closed"] is None and uni["students"][0] == 21117 and uni["ended"]
+    # Charles de Gaulle–Étoile: closed during the war, in use today; a figure after the closure date is history
+    assert B.closed_reason({"m": {"P3999": ["1939-09-02", "1942-10-06"], "P5817": ["Q55654238"]}}, TODAY) is None
+    assert B.closed_reason({"st": [stmt("P1373", 40000, "2022-01-01")], "m": {"P3999": ["1940-12-20"]}}, TODAY) is None
+    assert B.closed_reason({"st": [stmt("P3872", 0, "2020-01-01")], "m": {"P3999": ["2019-04-06"]}}, TODAY)  # Atatürk
+    assert B.closed_reason({"m": {"P31": ["Q4663385"], "P5817": ["Q11639308"], "P3999": ["1940-12-20"]}}, TODAY)
+
+
+def test_a_central_university_is_not_an_open_university():
+    f = B.wd_facts(wd_entry(stmt("P2196", 22893, "2023-01-01"), p31=["Q3351682"]), TODAY)
+    assert B.university_kind("Jamia Millia Islamia", f, "Q2340211") == "campus"
+    assert B.university_kind("Indira Gandhi National Open University", f, "Q2028659") == "open"
+    assert B.university_kind("X", B.wd_facts(wd_entry(p31=["Q6755402"]), TODAY), "Q9") == "open"
 
 
 def sample_rows():
@@ -224,10 +244,11 @@ def test_real_answers_parse_into_dated_figures():
     chennai = B.wd_facts(rows["Q502670"], TODAY)
     assert chennai["annual"][1] == 2022 and chennai["annual"][2] == "monthly 12" and 16e6 < chennai["annual"][0] < 17e6
     ataturk = B.wd_facts(rows["Q86473"], TODAY)
-    assert ataturk["closed"] == "P3999 2019-04-06" and ataturk["annual"][0] == 0 and ataturk["iata"] == "ISL"
+    assert ataturk["ended"] == "P3999 2019-04-06" and ataturk["annual"][0] == 0 and ataturk["iata"] == "ISL"
+    assert ataturk["closed"] is None             # "in use" (cargo): not closed for what is not an airport
     assert B.wd_facts(rows["Q4945508"], TODAY)["daily"][:2] == (2821000, 2017)
     assert B.wd_facts(rows["Q16952"], TODAY)["students"][:2] == (50481, 2025)
-    assert B.wd_facts(rows["Q1266839"], TODAY)["closed"] == "P582 2010-04-30"
+    assert B.wd_facts(rows["Q1266839"], TODAY)["ended"] == "P5817 Q11639308"            # Durban: decommissioned
     assert rows["Q782123"]["l"]["en"] == "Torino Porta Susa railway station"
 
 
@@ -582,10 +603,13 @@ def test_malls_mapped_twice_and_airport_terminals(tmp_path):
            way(3, "Souk Al Bahar", 45.003, 7.006, 45.005, 7.009, shop="mall"),                # a neighbour
            way(4, "Changi Airport Terminal 2", 45.05, 7.05, 45.055, 7.055, shop="mall"),
            way(5, "Jewel Changi Airport", 45.06, 7.06, 45.063, 7.063, shop="mall"),
-           way(6, "Westfield Airport West Shopping Centre", 45.08, 7.08, 45.083, 7.083, shop="mall")]
+           way(6, "Westfield Airport West Shopping Centre", 45.08, 7.08, 45.083, 7.083, shop="mall"),
+           way(7, "Beverly Center", 45.1, 7.1, 45.103, 7.103, shop="mall"),
+           way(8, "Beverly Connection Shopping Center", 45.1035, 7.1, 45.106, 7.103, shop="mall")]   # across the street
     r, doc = bake_fixture(tmp_path, els)
     names = sorted(p["name"] for p in doc["pois"])
-    assert names == ["Jewel Changi Airport", "Souk Al Bahar", "The Dubai Mall", "Westfield Airport West Shopping Centre"]
+    assert names == ["Beverly Center", "Beverly Connection Shopping Center", "Jewel Changi Airport", "Souk Al Bahar",
+                     "The Dubai Mall", "Westfield Airport West Shopping Centre"]
 
 
 def test_localized_names_come_from_osm_then_wikidata_and_only_when_they_differ():
