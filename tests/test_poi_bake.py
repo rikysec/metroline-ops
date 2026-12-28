@@ -204,6 +204,18 @@ def test_a_monthly_series_is_summed_and_a_partial_year_skipped():
     assert B.pick_figure(rows + [stmt("P3872", 13000, "2025-01-01")], "P3872", TODAY)[0] == 13000   # yearly first
 
 
+def test_a_pandemic_year_gives_way_to_2019():
+    bali = [stmt("P3872", 24_000_000, "2019-01-01"), stmt("P3872", 2_700_000, "2020-01-01"),
+            stmt("P3872", 18_000_000, "2018-01-01")]
+    assert B.pick_figure(bali, "P3872", TODAY)[:2] == (24_000_000, 2019)
+    assert "pandemic" in B.pick_figure(bali, "P3872", TODAY)[2]
+    assert B.pick_figure(bali + [stmt("P3872", 23_000_000, "2023-01-01")], "P3872", TODAY)[:2] == (23_000_000, 2023)
+    assert B.pick_figure([stmt("P3872", 2_700_000, "2021-01-01")], "P3872", TODAY)[:2] == (2_700_000, 2021)  # nothing older
+    assert B.pick_figure([stmt("P3872", 5e6, "2019-01-01"), stmt("P3872", 0, "2020-01-01")], "P3872", TODAY)[0] == 0
+    students = [stmt("P2196", 30000, "2019-01-01"), stmt("P2196", 20000, "2021-01-01")]
+    assert B.pick_figure(students, "P2196", TODAY)[:2] == (20000, 2021)          # not a traffic count
+
+
 def test_closure_signals():
     assert B.closed_reason({"m": {"P3999": ["2019-04-06"]}}, TODAY) == "P3999 2019-04-06"
     assert B.closed_reason({"m": {"P576": ["?"]}}, TODAY)                                   # date unknown: closed

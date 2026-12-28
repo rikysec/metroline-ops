@@ -335,7 +335,8 @@ Every file says `"rules": 2` and `"osmDate"` (the day of its Overpass answer). W
   name within 400 m are merged, and the group sits at its largest member (never the mean of distant members). A
   multi-site relation joins a group only inside its own box, and only for universities and hospitals.
 * **Wikidata figures by date.** Statements are read with their rank and qualifiers: the latest year by P585 (never
-  the maximum over the years), a monthly series summed and scaled to 12 months, ended and deprecated statements out.
+  the maximum over the years; a lockdown year 2020-2021 gives way to a larger 2019), a monthly series summed and
+  scaled to 12 months, ended and deprecated statements out.
   Ceilings (logged as flags): a station above 1.5 M a day (4 M for the listed mega-hubs), an airport or attraction
   above 400 000, a university above 60 000 students (clamped), 160 000 seats, 12 000 beds. An item closed by P576,
   P3999, P5817 or a "former …" class lends no figure (the POI stays on OSM evidence) unless a later figure or an

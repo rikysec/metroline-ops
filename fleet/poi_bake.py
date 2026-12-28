@@ -245,6 +245,8 @@ def overpass(bbox, retries=3, abox=None):
 # needs no new query.
 FIGURE_PROPS = ("P1373", "P3872", "P1174", "P1083", "P2196", "P6801")   # daily pax, annual pax, visitors/yr, capacity, students, beds
 ANNUAL_PROPS = ("P3872", "P1174")                                       # counts per year: a monthly series is summed
+TRAFFIC_PROPS = ("P1373", "P3872", "P1174")                             # passenger and visitor counts
+PANDEMIC_YEARS = (2020, 2021)                                           # … whose latest year may be a lockdown year
 APP_LANGS = ("ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt",
              "ru", "sv", "th", "tr", "uk", "vi", "zh-Hans", "zh-Hant")
 WD_LABEL_LANGS = ("ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "id", "it", "ja", "ko", "nb", "no", "nl", "pl",
@@ -476,7 +478,9 @@ def pick_figure(rows, prop, today=None):
     deprecated statements out; statements ended (P582) before today out when a current one exists; the latest year
     by P585 (else P580) wins, preferred rank then the largest value within that year; for annual counts (P3872,
     P1174) a year of month-precision statements is a monthly series: ≥ 6 months are summed and scaled to 12, fewer
-    are not a year; an undated statement only when nothing is dated (preferred, then the largest)."""
+    are not a year; an undated statement only when nothing is dated (preferred, then the largest). A traffic count
+    whose latest year is 2020 or 2021 gives way to a larger 2019 one (the pandemic years are not today's traffic),
+    unless it is 0 (a place closed then, Atatürk)."""
     today = today or date.today()
     s = [r for r in rows if r.get("p") == prop and r.get("r") != "deprecated" and r.get("v") is not None]
     if not s:
@@ -498,7 +502,8 @@ def pick_figure(rows, prop, today=None):
     years = {}
     for r in dated:
         years.setdefault(when(r)[0], []).append(r)
-    for y in sorted(years, reverse=True):
+
+    def year_value(y):
         rs = years[y]
         if prop in ANNUAL_PROPS:
             yearly = [r for r in rs if (r.get("pr") or 0) <= 9]          # year precision, or dated by P580 only
@@ -513,8 +518,19 @@ def pick_figure(rows, prop, today=None):
                 return (total * 12 / len(months), y, f"monthly {len(months)}")
             if len(months) == 1 and all((r.get("pr") or 0) >= 11 for r in rs):
                 return (best(rs)["v"], y, "year")                        # a yearly figure dated by its last day
-            continue          # 2-5 months of a year in progress: not a year, try the one before
+            return None       # 2-5 months of a year in progress: not a year, try the one before
         return (best(rs)["v"], y, "year")
+
+    for y in sorted(years, reverse=True):
+        got = year_value(y)
+        if got is None:
+            continue
+        if prop in TRAFFIC_PROPS and y in PANDEMIC_YEARS and 2019 in years and got[0] > 0:   # 0 = closed, not a lockdown
+            before = year_value(2019)
+            if before and before[0] > got[0]:
+                # the latest count is a pandemic year (Bali 2020: a tenth of its traffic): 2019 is nearer today's
+                return (before[0], 2019, before[2] + f", {y} pandemic year skipped")
+        return got
     r = best(s)
     return (r["v"], None, "undated")
 
