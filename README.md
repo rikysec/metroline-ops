@@ -335,22 +335,27 @@ Every file says `"rules": 2` and `"osmDate"` (the day of its Overpass answer). W
   name within 400 m are merged, and the group sits at its largest member (never the mean of distant members). A
   multi-site relation joins a group only inside its own box, and only for universities and hospitals.
 * **Wikidata figures by date.** Statements are read with their rank and qualifiers: the latest year by P585 (never
-  the maximum over the years; a lockdown year 2020-2021 gives way to a larger 2019), a monthly series summed and
-  scaled to 12 months, ended and deprecated statements out.
+  the maximum over the years; a lockdown year 2020-2021 gives way to a larger count of the last year from 2014 to
+  2019), a monthly series summed and scaled to 12 months, ended and deprecated statements out.
   Ceilings (logged as flags): a station above 1.5 M a day (4 M for the listed mega-hubs), an airport or attraction
   above 400 000, a university above 60 000 students (clamped), 160 000 seats, 12 000 beds. An item closed by P576,
   P3999, P5817 or a "former …" class lends no figure (the POI stays on OSM evidence) unless a later figure or an
   "in use" state says otherwise; airports read closure strictly (P582 too) and are dropped.
 * **Stations** at the 3 000 default take the sum of their parts' P1373 (P527/P361: Shinjuku 2.1 M) when no part is a
-  POI of its own; freight yards and signal posts are dropped; a default station within 300 m of a counted one with
-  the same name is the same station.
+  POI of its own; freight yards and signal posts are dropped; a default station within 300 m of a counted one whose
+  name contains its name, or the reverse, is the same station (both names of at least 4 characters: 新大久保 is not
+  大久保).
 * **Airports** come from relations too, over the catalogue radius (not just the box), and sit at their largest
   terminal. An IATA code is not proof: air bases, heliports, seaplane bases, general aviation, runway stands and
-  closed fields are dropped (OSM tags, Wikidata class, name) unless a recent passenger count says otherwise. Without
-  a count: 8 000 a day with evidence of international traffic, else 2 000.
+  closed fields are dropped (OSM tags, Wikidata class, name) unless a recent passenger count says otherwise. Each
+  aerodrome element is judged on its own before it is merged with the civil airport sharing its IATA code (an air
+  base on the same runway no longer takes the civil airport with it). Without a count: 8 000 a day with evidence of
+  international traffic, else 2 000; also when the only count is a smaller one of 2020 or 2021.
 * **Universities**: 0.7 × students, shared across the sites of the item (in the city, or across the fleet for a
-  network), at most 40 000 a day per POI. Open and distance universities get no student scoring; farms, observatories
-  and research institutes are not campuses; academies and military schools without a count are capped at 4 000.
+  network), at most 40 000 a day per POI and 4 000 per site of a network (its item in places more than 50 km apart).
+  Open and distance universities get no student scoring; farms, observatories, research institutes and academies of
+  sciences are not campuses; military, police, arts and sports academies, and academies under 100 000 m², are capped
+  at 4 000 without a count (a big academy such as RANEPA is a campus).
 * **Stadiums** ≥ 10 000 seats at 0.09 × capacity (about 41 events a year at 80 % of capacity over 365 days).
   Conference centres only with a capacity or a yearly visitor count. Malls ≥ 10 000 m², the same mall mapped twice
   (same name once generic words are gone, within 250 m, or two malls within 30 m) counted once, airport terminals,
@@ -358,14 +363,24 @@ Every file says `"rules": 2` and `"osmDate"` (the day of its Overpass answer). W
 * **Lifecycle**: OSM lifecycle prefixes and status tags, opening and end dates, and names marking a place as closed,
   former, planned or under construction in several languages.
 * **Numbers**: `60,000`, `60.000`, `60 000` and `60'000` are all 60 000.
-* **Overrides** (`fleet/poi_overrides.json`, curated hub figures): an entry applies only inside its own city's box,
-  by Wikidata item then by name or alias, to its `type` (default: a station, or a stadium by name); with `lat`/`lon`
-  it must be within 1.5 km, and is added as a POI (`override/<city>-<slug>`) when nothing matches. `ifNoWikidata`
-  keeps a measured figure. Entries matching nothing are listed in the run summary.
+* **Overrides** (`fleet/poi_overrides.json`, curated hub figures): an entry applies in its own city's file, and in
+  another city's file only inside its own city's box (the same station in two overlapping files), to its `type`
+  (default: a station, or a stadium by name). It matches by Wikidata item, then by `osmId` (any member of the place),
+  at any distance, then by name or alias; `matchBy` (`wikidata`, `osmId` or `name`) allows only that key. With
+  `lat`/`lon` a name must be within 1.5 km, and the entry is added as a POI (`override/<city>-<slug>`) when nothing
+  matches, unless a POI of its type with its item is already there. `ifNoWikidata` keeps a measured figure. Entries
+  matching nothing are listed in the run summary. 143 entries come from the hub curation of 28 December 2026, each
+  with `action`, `basis`, `arithmetic`, `source`, `sourceName`, `year`/`period`, `confidence` and a `note`:
+  `visitorsPerDay` is boardings plus alightings (the basis of the owner entries and of most P1373 values; the Indian
+  entries are the published one-way footfall), `entriesPerDay` the one-way count. Stadium overrides follow the
+  0.09 rule. `validate_overrides()` (keys, a fleet city, a figure in range, a point within the city's reach, no
+  repeated key) runs on the shipped file in the tests.
 * **`names`**: optional `{language: name}` for the app's languages, from OSM `name:<lang>`, else the Wikidata label,
   only where it differs from `name`. Schema stays 1.
-* **Robustness**: an Overpass `remark` (a timeout inside a 200 answer) is a failure, and an incomplete Wikidata answer
-  publishes nothing: the city stays due and is retried.
+* **Robustness**: an Overpass `remark` (a timeout inside a 200 answer) is asked once more, then that city publishes
+  nothing, stays due and the run goes on; 429/503/504 and timeouts on every attempt (3 × 2 mirrors) stop the run; an
+  incomplete Wikidata answer publishes nothing and stops the run. A city that failed in the last day goes after the
+  others.
 
 Caches (`~/mtld/state/poi_work`): the Overpass answer of each city (`poi_<id>.osm.json.gz`, kept 200 days, reused by
 a bake for 14) and the Wikidata rows per item (`poi_wd_rows.json.gz`, asked again after 30 days). The refresh clock

@@ -612,6 +612,17 @@ def test_a_network_site_is_capped_like_a_small_campus(tmp_path):
     assert doc["pois"][0]["visitorsPerDay"] == 40000
 
 
+def test_a_network_share_does_not_absorb_the_other_buildings_of_the_city(tmp_path):
+    els = [node(1, "King's College London, Waterloo Campus", amenity="university", wikidata="Q245247"),
+           way(2, "King's College London, Strand Campus", 45.014, 7.0, 45.018, 7.005, amenity="university")]
+    wd = {"Q245247": wd_entry(stmt("P2196", 18630, "2023-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd, network_sites={"Q245247": 2})
+    by = {p["id"]: p["visitorsPerDay"] for p in doc["pois"]}
+    assert by["node/1"] == B.SMALL_CAMPUS_CAP and by["way/2"] > B.SMALL_CAMPUS_CAP
+    r, doc = bake_fixture(tmp_path, els, wd)                          # no network: the building is in the enrolment
+    assert [p["id"] for p in doc["pois"]] == ["node/1"]
+
+
 def test_a_longer_station_name_is_not_a_duplicate_of_a_short_one(tmp_path):
     els = [node(1, "大久保", railway="station", wikidata="Q1"), node(2, "新大久保", lat=45.001, railway="station"),
            node(3, "Paddington", lat=45.1, railway="station"), node(4, "London Paddington", lat=45.1005,

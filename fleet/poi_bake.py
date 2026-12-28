@@ -1394,8 +1394,11 @@ def merge_places(raws):
 
 def absorb_faculties(pois):
     """A university building scored by its footprint, within 3 km of a POI of the same institution scored by its
-    students, is part of that enrolment: it is not counted again (Sapienza, UNAM, Zagreb counted 1.5–2×)."""
-    counted = [p for p in pois if p["type"] == "university" and p["source"].startswith("students") and p.get("_key")]
+    students, is part of that enrolment: it is not counted again (Sapienza, UNAM, Zagreb counted 1.5–2×). Not when that
+    POI holds only a network's capped share per site: the city's other buildings are not in it (King's College
+    London: Waterloo at 4 000, Strand and Guy's on their own footprint)."""
+    counted = [p for p in pois if p["type"] == "university" and p["source"].startswith("students")
+               and "(network" not in p["source"] and p.get("_key")]
     out = []
     for p in pois:
         if p["type"] == "university" and p["source"].startswith("area") and p.get("_key") and any(
