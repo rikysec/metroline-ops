@@ -296,3 +296,82 @@ def test_students_above_the_ceiling_are_clamped_and_flagged(tmp_path):
     r, doc = bake_fixture(tmp_path, els, wd)
     assert doc["pois"][0]["visitorsPerDay"] <= B.STUDENT_CEILING * B.STUDENT_FACTOR
     assert any("clamped" in f["action"] for f in r["flags"])
+
+
+# ------------------------------------------------------------------------------------------------ airports (A1, A2)
+CITY = {"id": "testcity", "bbox": [45.0, 7.0, 45.1, 7.1], "lat": 45.05, "lon": 7.05, "radiusKm": 20}
+
+
+def test_the_query_selects_aerodromes_and_terminals_over_the_radius():
+    box = B.airport_box(CITY)
+    assert box[0] < 45.0 - 0.1 and box[3] > 7.1 + 0.1                 # 20 km beyond the tight bbox
+    q, _ = B.overpass_query(CITY["bbox"], box)
+    assert f'nwr["aeroway"="aerodrome"]["name"]({box[0]},{box[1]},{box[2]},{box[3]})' in q
+    assert f'nwr["aeroway"="terminal"]({box[0]},{box[1]},{box[2]},{box[3]})' in q
+    assert 'nwr["railway"="station"]["name"](45.0,7.0,45.1,7.1)' in q
+    assert B.airport_box({"id": "x", "bbox": [1, 2, 3, 4]}) is None
+
+
+def test_a_relation_airport_is_kept_and_sits_at_its_largest_terminal(tmp_path):
+    els = [rel(1, "Aéroport de Paris-Orly", 45.02, 7.02, 45.05, 7.06, aeroway="aerodrome", iata="ORY", wikidata="Q1"),
+           way(2, "Orly 4", 45.040, 7.040, 45.041, 7.041, aeroway="terminal"),
+           way(3, "Orly 1-2-3", 45.030, 7.030, 45.033, 7.034, aeroway="terminal")]
+    wd = {"Q1": wd_entry(stmt("P3872", 33_100_000, "2023-01-01"), p31=["Q644371"])}
+    r, doc = bake_fixture(tmp_path, els, wd, city=CITY)
+    [p] = doc["pois"]
+    assert p["visitorsPerDay"] == round(33_100_000 / 365) and p["source"] == "P3872 2023"
+    assert (p["lat"], p["lon"]) == (45.0315, 7.032)                      # the larger terminal, not the airfield centre
+
+
+def test_airports_beyond_the_bbox_count_within_the_radius_only(tmp_path):
+    els = [node(1, "Madrid-Barajas", lat=45.20, lon=7.05, aeroway="aerodrome", iata="MAD"),     # 16.7 km out
+           node(2, "Far Field", lat=45.30, lon=7.05, aeroway="aerodrome", iata="FAR")]            # 27.8 km out
+    r, doc = bake_fixture(tmp_path, els, city=CITY)
+    assert [p["name"] for p in doc["pois"]] == ["Madrid-Barajas"]
+
+
+@pytest.mark.parametrize("name,tags,entry", [
+    ("Base Aérea de Zaragoza", {}, None),
+    ("Paya Lebar Air Base", {}, None),
+    ("横田基地", {}, None),
+    ("1. Ana Jet Üs Komutanlığı", {}, None),
+    ("Some Field", {"military": "airfield"}, None),
+    ("Some Field", {"aerodrome:type": "military"}, None),
+    ("Some Field", {}, wd_entry(p31=["Q695850"])),
+    ("East 34th Street Heliport", {}, None),
+    ("Boston Harbor Seaplane Base", {}, None),
+    ("Southport Flying Club", {}, None),
+    ("Jinnah International Airport Arrivals", {}, None),
+    ("İstanbul Atatürk Havalimanı", {}, wd_entry(stmt("P3872", 0, "2020-01-01"), closed={"P3999": ["2019-04-06"]})),
+])
+def test_non_commercial_airfields_are_dropped(tmp_path, name, tags, entry):
+    els = [node(1, name, lat=45.05, lon=7.05, aeroway="aerodrome", iata="XXX", wikidata="Q5", **tags)]
+    r, doc = bake_fixture(tmp_path, els, {"Q5": entry} if entry else None, city=CITY)
+    assert doc["pois"] == []
+
+
+def test_airport_defaults_and_joint_use(tmp_path):
+    els = [node(1, "Yangon International Airport", lat=45.05, lon=7.05, aeroway="aerodrome", iata="RGN"),
+           node(2, "Regional Field", lat=45.06, lon=7.06, aeroway="aerodrome", iata="RGF"),
+           node(3, "평양국제비행장", lat=45.07, lon=7.07, aeroway="aerodrome", iata="FNJ", wikidata="Q491767"),
+           node(4, "Joint Air Base", lat=45.08, lon=7.08, aeroway="aerodrome", iata="JAB", wikidata="Q7"),
+           node(5, "No Code Field", lat=45.09, lon=7.09, aeroway="aerodrome")]
+    wd = {"Q491767": wd_entry(p31=["Q644371"]),
+          "Q7": wd_entry(stmt("P3872", 3_650_000, "2024-01-01"), p31=["Q695850"])}
+    r, doc = bake_fixture(tmp_path, els, wd, city=CITY)
+    by = {p["name"]: p for p in doc["pois"]}
+    assert by["Yangon International Airport"]["visitorsPerDay"] == 8000
+    assert by["Yangon International Airport"]["source"] == "default airport (international, no count)"
+    assert by["Regional Field"]["visitorsPerDay"] == 2000
+    assert by["평양국제비행장"]["visitorsPerDay"] == 8000
+    assert by["Joint Air Base"]["visitorsPerDay"] == 10000              # passengers counted: a civil airport too
+    assert "No Code Field" not in by
+
+
+def test_an_airport_mapped_as_node_and_relation_is_one_poi(tmp_path):
+    els = [rel(1, "Schiphol", 45.02, 7.02, 45.06, 7.07, aeroway="aerodrome", iata="AMS"),
+           node(2, "Amsterdam Airport Schiphol", lat=45.045, lon=7.045, aeroway="aerodrome", iata="AMS", wikidata="Q9694")]
+    wd = {"Q9694": wd_entry(stmt("P3872", 66_800_000, "2024-01-01"))}
+    r, doc = bake_fixture(tmp_path, els, wd, city=CITY)
+    [p] = doc["pois"]
+    assert p["wikidata"] == "Q9694" and p["visitorsPerDay"] == round(66_800_000 / 365) and p["merged"] == 2

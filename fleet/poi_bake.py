@@ -141,22 +141,44 @@ def overpass_wait_for_slot(max_polls=5, max_wait=180):
     return waited
 
 
-def overpass(bbox, retries=3):
+QUERY_VERSION = 2   # 2: aerodromes and terminals over the catalogue radius (airport_box), terminals selected
+
+
+def airport_box(city):
+    """bbox ∪ the square around the centre with side 2 × radiusKm: the airports of the city's catchment, which the
+    tight bboxes of the pinned cities leave out (Barajas, El Prat, Heathrow). None without a centre and radius."""
+    bbox = city["bbox"]
+    if city.get("lat") is None or city.get("lon") is None or not city.get("radiusKm"):
+        return None
+    r = float(city["radiusKm"])
+    dlat = r / 111.32
+    dlon = r / (111.32 * max(0.05, math.cos(math.radians(city["lat"]))))
+    return [round(min(bbox[0], city["lat"] - dlat), 4), round(min(bbox[1], city["lon"] - dlon), 4),
+            round(max(bbox[2], city["lat"] + dlat), 4), round(max(bbox[3], city["lon"] + dlon), 4)]
+
+
+def overpass_query(bbox, abox=None):
+    s, w, n, e = bbox[0], bbox[1], bbox[2], bbox[3]
+    bb = f"({s},{w},{n},{e})"
+    ab = f"({abox[0]},{abox[1]},{abox[2]},{abox[3]})" if abox else bb
+    big = (n - s) * (e - w) > 0.2
+    return f"""[out:json][timeout:{90 if big else 60}][maxsize:{268435456 if big else 134217728}];(
+nwr["aeroway"="aerodrome"]["name"]{ab};
+nwr["aeroway"="terminal"]{ab};
+nwr["railway"="station"]["name"]{bb};
+nwr["leisure"="stadium"]["name"]{bb};
+nwr["amenity"~"^(university|hospital|conference_centre)$"]["name"]{bb};
+nwr["shop"="mall"]["name"]{bb};
+);out tags bb qt;""", big
+
+
+def overpass(bbox, retries=3, abox=None):
     """One request per city: tags + bounds only ("out tags bb qt"). Measured on the exact selection: the runtime is
     the bbox selection, not the output, and geometry doubles the bytes for nothing (the footprint estimate below
     uses the bounds). [timeout:60][maxsize:128 MiB]: the dispatcher admits a query only if its declared budget is
     at most half of what is free, so the defaults (180 s / 512 MiB) get 504 under load. Returns the element list
     or raises OverpassBusy (never returns None)."""
-    s, w, n, e = bbox[0], bbox[1], bbox[2], bbox[3]
-    bb = f"({s},{w},{n},{e})"
-    big = (n - s) * (e - w) > 0.2
-    q = f"""[out:json][timeout:{90 if big else 60}][maxsize:{268435456 if big else 134217728}];(
-nwr["aeroway"="aerodrome"]["name"]{bb};
-nwr["railway"="station"]["name"]{bb};
-nwr["leisure"="stadium"]["name"]{bb};
-nwr["amenity"~"^(university|hospital|conference_centre)$"]["name"]{bb};
-nwr["shop"="mall"]["name"]{bb};
-);out tags bb qt;"""
+    q, big = overpass_query(bbox, abox)
     body = ("data=" + urllib.parse.quote(q)).encode()
     load_errors = 0
     for attempt in range(retries):
@@ -527,6 +549,7 @@ def wd_facts(entry, today=None):
 
 def classify(t):
     if t.get("aeroway") == "aerodrome": return "airport"
+    if t.get("aeroway") == "terminal": return "terminal"     # not a POI: the door of its airport
     if t.get("railway") == "station" and t.get("station") not in ("subway", "light_rail", "monorail", "funicular"): return "rail_station"
     if t.get("leisure") == "stadium": return "stadium"
     if t.get("amenity") == "university": return "university"
@@ -719,17 +742,87 @@ def wd_size(f, key, ceiling, name, qid, ctx, clamp=False):
     return fig[0] if fig[0] > 0 else None
 
 
+# ---------------------------------------------------------------------------------------------- airports (A1, A2)
+# An IATA code alone is not proof of a commercial airport: air bases, heliports, seaplane bases, flying clubs, closed
+# fields and runway stands carry one too. Explicit signals only (OSM tags, Wikidata class, name); with none, an airport
+# with an IATA code keeps a default, 8 000 a day with evidence of international traffic, else 2 000.
+AIRPORT_P31_DROP = {
+    "Q695850": "air base", "Q245016": "military base", "Q2886620": "military base", "Q62649420": "military base",
+    "Q502074": "heliport", "Q534159": "heliport", "Q3143713": "seaplane base",
+    "Q62782337": "general aviation", "Q3631092": "airstrip", "Q2265915": "glider field"}
+AIRPORT_P31_INTL = {"Q644371"}                     # international airport
+AIRPORT_P31_COMMERCIAL = {"Q644371", "Q94993988"}  # … and commercial traffic aerodrome
+AIRPORT_NAME_DROP = [
+    ("military", re.compile(
+        r"\b(?:air ?base|air force|airforce|air station|naval air|military|militaire|militar|militare|"
+        r"base aer(?:ea|ienne)|fliegerhorst|pangkalan udara|lanud|cfb|afb|raf|army|garrison|cantonment|barracks?|barraks)\b"
+        r"|hava us|jet us|ana jet|基地|空军|軍用|军用|自衛隊|공군|비행단|군용|военн|војни|نظامی|عسكري|ایربیس|ائیر بیس")),
+    ("heliport or seaplane base", re.compile(
+        r"heliport|helipad|heliporto|helipuerto|hubschrauber|ヘリポート|直升机|헬기장|seaplane|water aerodrome"
+        r"|vandflyveplads|hydrobase|wasserflug|hospital|klinikum|hopital")),
+    ("general aviation", re.compile(
+        r"\b(?:aero ?club|aeroclube|aero-?club|flying club|fliegerclub|segelflug|gliding|glider|airpark|air park|"
+        r"airstrip|air strip|recreational|ultralight|flight school|flying school|aviation technology)\b"
+        r"|通用机场|飞行学院|경비행장|ультралег")),
+    ("not an airport", re.compile(
+        r"\b(?:arrivals?|departures?|apron|runway|phase ii|phase 2|cargo|gate [a-z]?\d+)\b|\bterminal \d\b|موقف المدرج|المدرج")),
+]
+AIRPORT_NAME_INTL = re.compile(
+    r"international|internacional|internazionale|internationale|uluslararasi|internasional|nemzetkozi|"
+    r"国际机场|國際機場|国際空港|국제|междунар|الدولي|بين المللی|بین المللی|अंतरराष्ट्रीय|quoc te")
+AIRPORT_TAGS_DROP = {"military", "private", "gliding", "airfield", "water", "heliport", "ultralight"}
+
+
+def airport_verdict(name, tags, f, today=None):
+    """('drop', reason) or ('keep', default visitors a day when no count is known). tags = the OSM tags of the
+    airport's members merged (None in a rescore), f = wd_facts of its item (or {})."""
+    today = today or date.today()
+    tags, f = tags or {}, f or {}
+    if f.get("closed"):
+        return "drop", f"closed ({f['closed']})"
+    a = f.get("annual")
+    recent_pax = bool(a and a[0] > 0 and a[1] and a[1] >= today.year - 6)
+    p31 = f.get("p31") or set()
+    reason = None
+    kind = (tags.get("aerodrome:type") or tags.get("aerodrome") or "").lower()
+    if (tags.get("military") or "no") != "no" or tags.get("landuse") == "military":
+        reason = "military (OSM)"
+    elif any(k in AIRPORT_TAGS_DROP for k in re.split(r"[;,\s]+", kind) if k):
+        reason = f"aerodrome type {kind} (OSM)"
+    if not reason:
+        hit = sorted(AIRPORT_P31_DROP[c] for c in p31 if c in AIRPORT_P31_DROP)
+        if hit and not (p31 & AIRPORT_P31_COMMERCIAL):
+            reason = hit[0] + " (Wikidata)"
+    if not reason:
+        for why, rx in AIRPORT_NAME_DROP:
+            if name_matches(rx, name):
+                reason = why + " (name)"
+                break
+    if reason and not (recent_pax and not reason.startswith("not an airport")):
+        return "drop", reason
+    intl = bool(p31 & AIRPORT_P31_INTL) or "international" in kind or name_matches(AIRPORT_NAME_INTL, name)
+    return "keep", (8000.0 if intl else 2000.0)
+
+
 def score_place(ty, name, g, f, qid, ctx):
     """Visitors a day of one merged place: Wikidata figure, else a size rule, else a default. g = the OSM facts of the
     group (area, capacity, beds, iata, members), f = wd_facts of its item (or {}). Returns (visitors, source) or
     (None, reason): None = not an attractor."""
+    default_airport = None
+    if ty == "airport":
+        verdict, x = airport_verdict(name, g.get("tags"), f, ctx.get("today"))
+        if verdict == "drop":
+            return None, x
+        default_airport = x
     v, src = wd_figure(ty, f, qid, name, ctx)
     if v is not None:
         return v, src
     if ty == "airport":
         if not (g.get("iata") or (f or {}).get("iata")):
             return None, "no IATA code"
-        return 8000.0, "default airport (IATA, no count)"
+        if default_airport >= 8000:
+            return default_airport, "default airport (international, no count)"
+        return default_airport, "default airport (IATA, no count)"
     if ty == "rail_station":
         if name_matches(STATION_NONPAX, name):
             return None, "freight, yard or signal post"
@@ -785,6 +878,36 @@ def tier_of(visitors):
     return "L" if visitors >= TIER_L else ("M" if visitors >= TIER_M else "S")
 
 
+def inside(bbox, lat, lon):
+    return bbox[0] <= lat <= bbox[2] and bbox[1] <= lon <= bbox[3]
+
+
+def place_airports(raws, terminals, city):
+    """Airports: kept when inside the bbox or within radiusKm of the centre (the query box is wider), and moved to
+    their largest passenger terminal (the door the 800 m reach is measured from), else they stay at the centre of their
+    bounds. A terminal belongs to the airport whose bounds contain it (a node airport: within 2.5 km)."""
+    bbox = city["bbox"]
+    centre = (city["lat"], city["lon"]) if city.get("lat") is not None and city.get("lon") is not None else None
+    reach = float(city.get("radiusKm") or 0) * 1000
+    out = []
+    for r in raws:
+        if r["type"] != "airport":
+            out.append(r)
+            continue
+        if not inside(bbox, r["lat"], r["lon"]) and not (centre and reach and meters(centre, (r["lat"], r["lon"])) <= reach):
+            continue
+        b = r.get("bounds")
+        if b:
+            mine = [t for t in terminals if b["minlat"] <= t["lat"] <= b["maxlat"] and b["minlon"] <= t["lon"] <= b["maxlon"]]
+        else:
+            mine = [t for t in terminals if meters((r["lat"], r["lon"]), (t["lat"], t["lon"])) <= 2500]
+        if mine:
+            t = max(mine, key=lambda t: (t["area"], -abs(t["lat"] - r["lat"])))
+            r = dict(r, lat=t["lat"], lon=t["lon"], anchored="terminal")
+        out.append(r)
+    return out
+
+
 def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None):
     cid, bbox = city["id"], city["bbox"]
     cache = os.path.join(out_dir, f"poi_{cid}.osm.json")
@@ -796,14 +919,14 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
             print(f"  OSM cache unreadable ({ex}) — refetching")
             os.remove(cache)
     if els is None:
-        els = overpass(bbox)   # raises OverpassBusy when the mirrors are saturated
+        els = overpass(bbox, abox=airport_box(city))   # raises OverpassBusy when the mirrors are saturated
         os.makedirs(out_dir, exist_ok=True)
         with open(cache + ".tmp", "w") as f:
             json.dump(els, f)
         os.replace(cache + ".tmp", cache)
         print(f"  OSM: {len(els)} elements")
 
-    raws = []
+    raws, terminals = [], []
     lifecycle = 0
     for e in els:
         t = e.get("tags", {}); ty = classify(t)
@@ -838,18 +961,24 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
             lat = sum(p["lat"] for p in geom) / len(geom); lon = sum(p["lon"] for p in geom) / len(geom)
         if lat is None or lon is None:
             continue
-        # A relation whose box spans more than 1.5 km (a university with several sites, a hospital trust) has no
-        # single door: it may only ENRICH a group anchored by one of its buildings, never anchor one itself.
+        if ty == "terminal":
+            terminals.append(dict(lat=lat, lon=lon, area=area or 0, bounds=b))
+            continue
+        # A university or hospital relation whose box spans more than 1.5 km (a university with several sites, a
+        # hospital trust) has no single door: it may only ENRICH a group anchored by one of its buildings. Never an
+        # airport: the airfield IS the relation (Orly, Linate, Schiphol were all dropped by this rule).
         multisite = False
-        if e["type"] == "relation" and b:
+        if e["type"] == "relation" and b and ty in ("university", "hospital"):
             diag = meters((b["minlat"], b["minlon"]), (b["maxlat"], b["maxlon"]))
             multisite = diag > 1500
         raws.append(dict(id=f"{e['type']}/{e['id']}", type=ty, name=t.get("name", ty), lat=lat, lon=lon,
-                         wd=t.get("wikidata"), iata=t.get("iata"), area=area, multisite=multisite,
+                         wd=t.get("wikidata"), iata=t.get("iata"), area=area, multisite=multisite, bounds=b,
+                         tags=(t if ty == "airport" else None),
                          capacity=num(t, "capacity", "seats"), beds=num(t, "beds", "hospital:beds")))
 
     if lifecycle:
         print(f"  closed, planned or under construction: {lifecycle} dropped")
+    raws = place_airports(raws, terminals, city)
     today = today or date.today()
     rows, complete = wikidata([r["wd"] for r in raws if r["wd"]], cache=wd_cache, max_age_days=wd_max_age_days)
     if wd_cache is not None:
@@ -858,7 +987,7 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         raise WikidataIncomplete(f"{cid}: Wikidata answered only part of the batches — nothing baked")
     wd = {q: wd_facts(e, today) for q, e in rows.items()}
     print(f"  Wikidata: {sum(1 for e in rows.values() if e.get('st') or e.get('m'))} items with data")
-    ctx = {"flags": [], "station_qids": {r["wd"] for r in raws if r["type"] == "rail_station" and r["wd"]}}
+    ctx = {"today": today, "flags": [], "station_qids": {r["wd"] for r in raws if r["type"] == "rail_station" and r["wd"]}}
 
     # --- merge elements of the same institution (same wikidata id, or same key within 400 m) ---
     groups = []
@@ -872,11 +1001,14 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
                 continue
             same_wd = r["wd"] and g["wd"] and r["wd"] == g["wd"]
             # a multi-site relation joins by identity (wikidata) or by name anywhere inside its own box
-            close = r.get("multisite") or meters((r["lat"], r["lon"]), (g["lat"], g["lon"])) < 400
+            d = meters((r["lat"], r["lon"]), (g["lat"], g["lon"]))
+            close = r.get("multisite") or d < 400
             same_key = bool(key) and g["key"] == key and close
-            # the same place mapped twice (node + area, or way + relation): same name within 400 m
-            same_name = bool(nn) and nn == norm_name(g["name"]) and close
-            if same_wd or same_key or same_name:
+            # the same place mapped twice (node + area, or way + relation): same name within 400 m; an airport's
+            # node, polygon and relation lie kilometres apart and share the IATA code or the name
+            same_name = bool(nn) and nn == norm_name(g["name"]) and (close or (r["type"] == "airport" and d < 5000))
+            same_iata = r["type"] == "airport" and r["iata"] and r["iata"] == g["iata"] and d < 8000
+            if same_wd or same_key or same_name or same_iata:
                 g["members"].append(r)
                 if not r.get("multisite"):
                     g["area"] = max(g["area"], r["area"] or 0)
@@ -912,8 +1044,12 @@ def bake(city, out_dir, overrides, wd_cache=None, wd_max_age_days=30, today=None
         if ov:
             visitors, src = float(ov["visitorsPerDay"]), "override"
         else:
+            tags = {}
+            for m in g["members"]:
+                tags.update({k: v for k, v in (m.get("tags") or {}).items() if k not in tags})
             visitors, src = score_place(ty, name, {"area": g["area"], "capacity": g["capacity"], "beds": g["beds"],
-                                                   "iata": g["iata"], "members": len(g["members"])}, w, g["wd"], ctx)
+                                                   "iata": g["iata"] or tags.get("iata"), "members": len(g["members"]),
+                                                   "tags": tags}, w, g["wd"], ctx)
         if visitors is None:
             dropped[ty] = dropped.get(ty, 0) + 1; continue
         visitors = finish_visitors(ty, visitors, src)
